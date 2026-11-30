@@ -135,10 +135,6 @@ NeuronStatus GetDlaPayload(const onnx::NodeProto& node,
   return NeuronStatus::OK();
 }
 
-bool IsAdapterFormattedDlaVersion(const NeuronRuntimeVersion& v) {
-  return GreaterEqualVersion(v, {4, 3, 0});
-}
-
 bool IsAdapterFormattedDlaNode(const onnx::NodeProto& node) {
   if (!IsValidDlaNode(node)) return false;
   return NeuronGraphContext::GetAttrInt(node, ADAPTER_DLA, 0) != 0;
@@ -242,8 +238,6 @@ NeuronStatus CreateEpContextNodes(
           compiled_dla_paths.size() == count,
       "CreateEpContextNodes: parallel arrays differ in length");
 
-  const bool is_adapter_dla = IsAdapterFormattedDlaVersion(neuron_version);
-
   for (size_t i = 0; i < count; ++i) {
     const std::string& graph_name = partition_names[i];
     const std::vector<std::string>& in_names  = input_names[i];
@@ -284,9 +278,9 @@ NeuronStatus CreateEpContextNodes(
         attrs.AddString(EP_SDK_VER, GetNeuronVersionDescription(neuron_version)));
     NEURON_RETURN_IF_ERROR(attrs.AddString(PARTITION_NAME, graph_name));
     NEURON_RETURN_IF_ERROR(attrs.AddString(SOURCE, EP_CONTEXT_SOURCE_NAME));
-    if (is_adapter_dla) {
-      NEURON_RETURN_IF_ERROR(attrs.AddInt(ADAPTER_DLA, 1));
-    }
+    // adapter_dla is never written: the DLA is always a --dla-file one (see
+    // ModelBuilder::Compile).  Nodes with adapter_dla=1 from older caches
+    // still load through RestoredFromAdapterFormattedDla.
 
     std::vector<const char*> in_cstr, out_cstr;
     in_cstr.reserve(in_names.size());

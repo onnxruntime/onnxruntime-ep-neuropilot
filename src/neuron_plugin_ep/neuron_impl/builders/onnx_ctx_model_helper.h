@@ -45,16 +45,16 @@ bool IsValidDlaNode(const onnx::NodeProto& node);
 // so context models produced before the plugin rename still load.
 bool IsOwnedEpContextSource(const std::string& source);
 
-// Which DLA format this Neuron runtime produces and consumes.
+// DLA formats.
 //
-// >= 4.3.0 uses the adapter ("compiled network") format: stored with
-// NeuronCompilation_storeCompiledNetwork and restored whole with
-// NeuronModel_restoreFromCompiledNetwork.
+// Written: always a "--dla-file" DLA, restored by building a one-operation
+// model around the com.mediatek.compiled_network RESTORE extension.  Neuron
+// reads it in place, so the EP frees the bytes after NeuronCompilation_finish.
 //
-// Older runtimes emit a DLA file via the "--dla-file" optimization string,
-// restored by building a one-operation model around the
-// com.mediatek.compiled_network RESTORE extension.
-bool IsAdapterFormattedDlaVersion(const NeuronRuntimeVersion& v);
+// Read only: the adapter ("compiled network") format that caches from earlier
+// EP versions hold (adapter_dla=1), restored whole with
+// NeuronModel_restoreFromCompiledNetwork.  Neuron keeps a host copy of that
+// network for the session's lifetime.
 
 // Returns true when the node uses adapter-formatted (compiled network) DLA.
 bool IsAdapterFormattedDlaNode(const onnx::NodeProto& node);
