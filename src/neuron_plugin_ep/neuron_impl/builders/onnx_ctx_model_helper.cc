@@ -119,7 +119,10 @@ NeuronStatus GetDlaPayload(const onnx::NodeProto& node,
                        "ep_cache_context must not contain '..'");
   NEURON_RETURN_IF_NOT(!ep_context_dir.empty(),
                        "ep_cache_context names a sidecar file but the context "
-                       "model directory is unknown");
+                       "model directory is unknown (was the model loaded from "
+                       "memory?). Set ep.context_file_path to the context "
+                       "model's path, or create the model with "
+                       "ep.context_embed_mode=1");
 
   const std::filesystem::path bin_path = ep_context_dir / attr;
   NEURON_RETURN_IF_NOT(std::filesystem::is_regular_file(bin_path),

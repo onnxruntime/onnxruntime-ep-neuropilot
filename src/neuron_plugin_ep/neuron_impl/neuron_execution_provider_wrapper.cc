@@ -1696,6 +1696,13 @@ OrtStatus* NeuronWrapper_Compile(
   const std::filesystem::path context_model_path =
       onnxruntime::neuron::GetContextModelPath(state->user_context_cache_path,
                                                source_model_path);
+  // Folder the DLA sidecar files are resolved against.  A bare file name
+  // ("model_ctx.onnx") has an empty parent path; ORT opened it relative to the
+  // current directory, so resolve its sidecars there as well.  Only read when an
+  // EPContext node is restored, so ordinary models are unaffected.
+  std::filesystem::path context_model_dir = context_model_path.parent_path();
+  if (context_model_dir.empty() && !context_model_path.empty())
+    context_model_dir = ".";
 
   // Each partition gets its own DLA and its own EPContext node.  ORT requires a
   // node for every fused node once generation is enabled, so this must cover
@@ -1752,7 +1759,7 @@ OrtStatus* NeuronWrapper_Compile(
     builder.SetUseNCHW(state->neuron_flags & NEURON_FLAG_USE_NCHW);
     builder.SetUseFp16(state->neuron_flags & NEURON_FLAG_USE_FP16);
     builder.SetGridSampleAbsGrid(state->gridsample_abs_grid);
-    builder.SetEpContextDir(context_model_path.parent_path());
+    builder.SetEpContextDir(context_model_dir);
     if (can_store_dla) {
       builder.SetStoreDla(true);
       builder.SetDlaPath(compiled_dla_paths[i]);
@@ -1826,6 +1833,18 @@ OrtStatus* NeuronWrapper_Compile(
   // ORT assembles and writes the context model itself; the EP only supplies the
   // nodes.  ep_context_nodes is null when the session is not generating one.
   if (can_store_dla && ep_context_nodes != nullptr) {
+    // Without ep.context_file_path the sidecars go beside the source model,
+    // which is where ORT writes <name>_ctx.onnx by default.  When the compiled
+    // model is written to memory instead (Compile API compile_to_bytes /
+    // compile_to_stream), the EP cannot tell, so say where the files went.
+    if (!state->context_embed_mode && state->user_context_cache_path.empty()) {
+      LOGS_NEURON(WARNING)
+          << "NeuronEP: ep.context_file_path is not set; DLA sidecar files are "
+             "written next to the source model in "
+          << context_model_dir.string()
+          << ". If the compiled model goes to memory, set ep.context_file_path "
+             "or use ep.context_embed_mode=1.";
+    }
     NeuronStatus ns = onnxruntime::neuron::CreateEpContextNodes(
         *ort_api, *state->model_editor_api, ctx_partition_names,
         ctx_input_names, ctx_output_names,
