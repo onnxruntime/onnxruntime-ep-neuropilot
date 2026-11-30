@@ -171,6 +171,39 @@ NeuronStatus ModelBuilder::ComposeNeuronModel() {
   NEURON_RETURN_IF_ERROR(RegisterModelInputs(/*add_new_operand*/ true));
   NEURON_RETURN_IF_ERROR(AddOperations());
   NEURON_RETURN_IF_ERROR(RegisterModelOutputs());
+  if (ctx_.graph.node_size() == 1 && IsValidDlaNode(ctx_.graph.node(0)))
+    NEURON_RETURN_IF_ERROR(OrderIoLikeDlaNode(ctx_.graph.node(0)));
+  return NeuronStatus::OK();
+}
+
+// ---------------------------------------------------------------------------
+// OrderIoLikeDlaNode
+// A cached DLA is restored through one RESTORE operation, and Neuron binds the
+// model's inputs and outputs to the DLA's by position.  The DLA was written
+// with the EPContext node's order, but ORT's subgraph may list them in another
+// order; with differently sized tensors that fails at execute time with
+// NEURON_OUTPUT_INSUFFICIENT_SIZE (seen on Depth Anything 3).  Put both lists
+// in the node's order.
+// ---------------------------------------------------------------------------
+NeuronStatus ModelBuilder::OrderIoLikeDlaNode(const onnx::NodeProto& node) {
+  auto reorder = [this](const auto& node_names, std::vector<uint32_t>& index_vec,
+                        std::vector<std::string>& model_names) -> NeuronStatus {
+    std::vector<uint32_t> indices;
+    std::vector<std::string> names;
+    for (const std::string& name : node_names) {
+      if (std::find(model_names.begin(), model_names.end(), name) == model_names.end())
+        continue;  // not a model input/output (e.g. an initializer)
+      indices.push_back(operand_indices_.at(name));
+      names.push_back(name);
+    }
+    NEURON_RETURN_IF_NOT(indices.size() == index_vec.size(),
+                         "OrderIoLikeDlaNode: EPContext node I/O does not match the model I/O");
+    index_vec = std::move(indices);
+    model_names = std::move(names);
+    return NeuronStatus::OK();
+  };
+  NEURON_RETURN_IF_ERROR(reorder(node.input(), input_index_vec_, neuron_model_->input_names_));
+  NEURON_RETURN_IF_ERROR(reorder(node.output(), output_index_vec_, neuron_model_->output_names_));
   return NeuronStatus::OK();
 }
 

@@ -260,6 +260,7 @@ class ModelBuilder {
   NeuronStatus RegisterModelInputs(bool add_new_operand);
   NeuronStatus AddOperations();
   NeuronStatus RegisterModelOutputs();
+  NeuronStatus OrderIoLikeDlaNode(const onnx::NodeProto& node);
 
   NeuronStatus SetOperandValue(uint32_t index, neuron::wrapper::Model::NNMemory* memory,
                                 size_t size, size_t offset);
