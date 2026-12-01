@@ -21,10 +21,10 @@
 #                                    .so, skips the download (local runs)
 #
 # 2. The public ONNX Runtime headers (onnxruntime_cxx_api.h,
-#    onnxruntime_ep_c_api.h, ...), sparse-checked out from the ORT repo.
+#    onnxruntime_ep_c_api.h, ...)
 #
-#      ORT_REPO_URL     ORT git remote
-#      ORT_REF          ORT ref to check out
+#      ORT_SRC_URL      ORT source tarball (.tar.xz)
+#      ORT_SRC_SHA256   expected SHA-256 of the tarball
 #      ORT_INCLUDE_DIR  optional: pre-existing header dir, skips the checkout
 
 name: build
@@ -41,8 +41,8 @@ permissions:
 env:
   CMAKE_BUILD_TYPE: Release
   # ONNX Runtime source providing the public headers
-  ORT_REPO_URL: "https://github.com/microsoft/onnxruntime.git"
-  ORT_REF: "v1.28.1"
+  ORT_SRC_URL: "http://deb.debian.org/debian/pool/main/o/onnxruntime/onnxruntime_1.27.1+dfsg.orig.tar.xz"
+  ORT_SRC_SHA256: "ff34fc8e0999443cb3d795163d1a2c74b5eceb7bc5c98b182c1447ce5193437c"
   # Android target; r27c == NDK 27.2.12479018
   ANDROID_NDK_RELEASE: "r27c"
   ANDROID_ABI: "arm64-v8a"
@@ -98,6 +98,7 @@ jobs:
             gh \
             curl \
             unzip \
+            xz-utils \
             ca-certificates \
             python3 \
             protobuf-compiler
@@ -179,14 +180,16 @@ jobs:
           if [ -n "${ORT_INCLUDE_DIR:-}" ] && [ -d "$ORT_INCLUDE_DIR" ]; then
             echo "Using pre-provided ORT_INCLUDE_DIR=$ORT_INCLUDE_DIR"
           else
-            # Blobless sparse checkout: only include/onnxruntime/core/session
-            # is materialised, the rest of the (large) ORT tree is never
-            # fetched.
-            rm -rf "$GITHUB_WORKSPACE/.ort-src"
-            git clone --depth 1 --filter=blob:none --sparse \
-              --branch "$ORT_REF" "$ORT_REPO_URL" "$GITHUB_WORKSPACE/.ort-src"
-            git -C "$GITHUB_WORKSPACE/.ort-src" sparse-checkout set \
-              include/onnxruntime/core/session
+            # Plain http mirror, so integrity rests on the pinned checksum.
+            # Only include/onnxruntime/core/session is extracted.
+            rm -rf "$GITHUB_WORKSPACE/.ort-src" "$GITHUB_WORKSPACE/ort-src.tar.xz"
+            mkdir -p "$GITHUB_WORKSPACE/.ort-src"
+            curl --fail --silent --show-error --location \
+              --output "$GITHUB_WORKSPACE/ort-src.tar.xz" "$ORT_SRC_URL"
+            echo "$ORT_SRC_SHA256  $GITHUB_WORKSPACE/ort-src.tar.xz" | sha256sum -c -
+            tar -xJf "$GITHUB_WORKSPACE/ort-src.tar.xz" -C "$GITHUB_WORKSPACE/.ort-src" \
+              --strip-components=1 --wildcards '*/include/onnxruntime/core/session/*'
+            rm -f "$GITHUB_WORKSPACE/ort-src.tar.xz"
             ORT_INCLUDE_DIR="$GITHUB_WORKSPACE/.ort-src/include/onnxruntime/core/session"
           fi
           test -f "$ORT_INCLUDE_DIR/onnxruntime_cxx_api.h"
