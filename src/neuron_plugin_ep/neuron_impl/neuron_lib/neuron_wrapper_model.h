@@ -136,7 +136,8 @@ class Model {
 
   std::unique_ptr<NNMemory> mem_initializers_;
   std::vector<std::unique_ptr<NNMemory>> mem_persist_buffers_;
-  // Keep raw DLA bytes alive until the destructor frees the Neuron handles.
+  // Raw DLA bytes for RESTORE operands (NO_COPY): must stay alive until
+  // NeuronCompilation_finish, then ModelBuilder::Compile releases them.
   // Each string has a separate allocation so growing this vector cannot move it.
   std::vector<std::unique_ptr<std::string>> raw_dla_payloads_;
 

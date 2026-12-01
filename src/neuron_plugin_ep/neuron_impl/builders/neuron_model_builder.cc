@@ -171,6 +171,39 @@ NeuronStatus ModelBuilder::ComposeNeuronModel() {
   NEURON_RETURN_IF_ERROR(RegisterModelInputs(/*add_new_operand*/ true));
   NEURON_RETURN_IF_ERROR(AddOperations());
   NEURON_RETURN_IF_ERROR(RegisterModelOutputs());
+  if (ctx_.graph.node_size() == 1 && IsValidDlaNode(ctx_.graph.node(0)))
+    NEURON_RETURN_IF_ERROR(OrderIoLikeDlaNode(ctx_.graph.node(0)));
+  return NeuronStatus::OK();
+}
+
+// ---------------------------------------------------------------------------
+// OrderIoLikeDlaNode
+// A cached DLA is restored through one RESTORE operation, and Neuron binds the
+// model's inputs and outputs to the DLA's by position.  The DLA was written
+// with the EPContext node's order, but ORT's subgraph may list them in another
+// order; with differently sized tensors that fails at execute time with
+// NEURON_OUTPUT_INSUFFICIENT_SIZE (seen on Depth Anything 3).  Put both lists
+// in the node's order.
+// ---------------------------------------------------------------------------
+NeuronStatus ModelBuilder::OrderIoLikeDlaNode(const onnx::NodeProto& node) {
+  auto reorder = [this](const auto& node_names, std::vector<uint32_t>& index_vec,
+                        std::vector<std::string>& model_names) -> NeuronStatus {
+    std::vector<uint32_t> indices;
+    std::vector<std::string> names;
+    for (const std::string& name : node_names) {
+      if (std::find(model_names.begin(), model_names.end(), name) == model_names.end())
+        continue;  // not a model input/output (e.g. an initializer)
+      indices.push_back(operand_indices_.at(name));
+      names.push_back(name);
+    }
+    NEURON_RETURN_IF_NOT(indices.size() == index_vec.size(),
+                         "OrderIoLikeDlaNode: EPContext node I/O does not match the model I/O");
+    index_vec = std::move(indices);
+    model_names = std::move(names);
+    return NeuronStatus::OK();
+  };
+  NEURON_RETURN_IF_ERROR(reorder(node.input(), input_index_vec_, neuron_model_->input_names_));
+  NEURON_RETURN_IF_ERROR(reorder(node.output(), output_index_vec_, neuron_model_->output_names_));
   return NeuronStatus::OK();
 }
 
@@ -1445,19 +1478,23 @@ NeuronStatus ModelBuilder::Compile(std::unique_ptr<wrapper::Model>& model) {
           neuron_model_->compilation_, static_cast<int32_t>(exe_pref_)),
       "setPreference");
 
-  const bool is_adapter_dla = IsAdapterFormattedDlaVersion(neuron_version_);
-  if (store_dla_ && !is_adapter_dla) {
-    std::string opt = "--dla-file " + dla_path_.string();
+  // The DLA cache is always written with --dla-file, on every runtime version.
+  // It is restored through the com.mediatek.compiled_network RESTORE extension,
+  // which reads the bytes in place and lets us free them after
+  // NeuronCompilation_finish.  The compiled-network format
+  // (storeCompiledNetwork / restoreFromCompiledNetwork) makes Neuron keep its
+  // own host copy of the whole network for the session's lifetime, on top of
+  // the copy the APU runs from (+1.1 GB for Nemotron on Genio 720).
+  // One setOptimizationString call: the user's options plus --dla-file.
+  std::string opt = neuron_optimization_string_;
+  if (store_dla_) {
+    if (!opt.empty()) opt += ' ';
+    opt += "--dla-file " + dla_path_.string();
+  }
+  if (!opt.empty()) {
     NEURON_RETURN_STATUS_ON_ERROR_WITH_NOTE(
         neuron_.NeuronCompilation_setOptimizationString(
             neuron_model_->compilation_, opt.c_str()),
-        "setting dla-file opt string");
-  }
-
-  if (!neuron_optimization_string_.empty()) {
-    NEURON_RETURN_STATUS_ON_ERROR_WITH_NOTE(
-        neuron_.NeuronCompilation_setOptimizationString(
-            neuron_model_->compilation_, neuron_optimization_string_.c_str()),
         "setting optimization string");
   }
 
@@ -1467,19 +1504,6 @@ NeuronStatus ModelBuilder::Compile(std::unique_ptr<wrapper::Model>& model) {
 
   LOGS_NEURON(VERBOSE) << "Compilation finished.";
 
-  if (store_dla_ && is_adapter_dla) {
-    auto* comp = neuron_model_->compilation_;
-    size_t buffer_size = 0;
-    NEURON_RETURN_STATUS_ON_ERROR_WITH_NOTE(
-        neuron_.NeuronCompilation_getCompiledNetworkSize(comp, &buffer_size),
-        "getCompiledNetworkSize");
-    std::string dla_buffer(buffer_size, '\0');
-    NEURON_RETURN_STATUS_ON_ERROR_WITH_NOTE(
-        neuron_.NeuronCompilation_storeCompiledNetwork(comp, dla_buffer.data(), dla_buffer.size()),
-        "storeCompiledNetwork");
-    NEURON_RETURN_IF_ERROR(WriteBinaryStringToFile(dla_path_, dla_buffer));
-  }
-
   // NeuronModel_setOperandValue only needs these buffers to outlive
   // NeuronCompilation_finish (see its docs in ___NeuronAdapter.h); the compiled
   // network holds its own copy.  model_ and compilation_ stay: the model must
@@ -1487,6 +1511,11 @@ NeuronStatus ModelBuilder::Compile(std::unique_ptr<wrapper::Model>& model) {
   neuron_model_->mem_initializers_.reset();
   neuron_model_->mem_persist_buffers_.clear();
   neuron_model_->mem_persist_buffers_.shrink_to_fit();
+  // The RESTORE operand is read in place (NO_COPY) while the network is
+  // compiled; finish has copied it to where the APU runs it, so the raw DLA
+  // bytes are no longer needed.  Keeping them doubled the cached model's memory.
+  neuron_model_->raw_dla_payloads_.clear();
+  neuron_model_->raw_dla_payloads_.shrink_to_fit();
 
   model.reset(neuron_model_.release());
   return NeuronStatus::OK();
