@@ -831,7 +831,7 @@ static std::vector<std::vector<int>> FindSupportedGroups(
       if (!probe_ok) continue;
     }
 
-    // the partition probe below skips groups with layout-sensitive ops
+    // the partition probe below cannot refuse layout-sensitive ops
     if (!state->skip_capability_probe && it->second->RequiresRuntimeProbe(node)) {
       std::string reason;
       if (!RuntimeProbeSupportsNode(graph_proto, ctx, i, state, reason)) {
@@ -1362,26 +1362,27 @@ static std::vector<std::vector<int>> FilterGroupsByDeviceSupport(
       }
     }
 
+    const auto is_converted = [&](int idx) {
+      return graph_proto.node(idx).domain() == kMSInternalNHWCDomain;
+    };
     const auto& layout_sensitive = LayoutSensitiveOps();
-    bool probe_would_be_stale = false;
+    bool converted = false, awaits_conversion = false;
     for (int idx : group) {
-      const auto& n = graph_proto.node(idx);
-      // before layout transformation this is not the graph Compile() gets;
-      // after it, ORT converted the node at our request and we must not decline
-      if (layout_sensitive.count(n.op_type()) || n.domain() == kMSInternalNHWCDomain) {
-        probe_would_be_stale = true;
-        break;
-      }
+      if (is_converted(idx)) converted = true;
+      else if (layout_sensitive.count(graph_proto.node(idx).op_type())) awaits_conversion = true;
     }
-    if (probe_would_be_stale) {
+    // before layout transformation this is not the graph Compile() gets; after
+    // it ORT requires the converted nodes back, so only the others can be refused
+    if (converted ? refused_out == nullptr : awaits_conversion) {
       kept.push_back(std::move(group));
       continue;
     }
 
-    bool ok = false;
     std::string reason;
     std::vector<int> refused_nodes;
-    ok = probe_compiles(group, reason, &refused_nodes);
+    const bool ok = probe_compiles(group, reason, &refused_nodes);
+    refused_nodes.erase(std::remove_if(refused_nodes.begin(), refused_nodes.end(), is_converted),
+                        refused_nodes.end());
 
     if (ok) {
       kept.push_back(std::move(group));
@@ -1389,6 +1390,10 @@ static std::vector<std::vector<int>> FilterGroupsByDeviceSupport(
       LOGS_NEURON(INFO) << "Partition of " << group.size() << " nodes rejected (" << reason
                         << "); excluding " << refused_nodes.size() << " of them";
       refused_out->insert(refused_nodes.begin(), refused_nodes.end());
+    } else if (converted) {
+      LOGS_NEURON(INFO) << "Partition of " << group.size() << " nodes rejected (" << reason
+                        << "), but its NHWC nodes cannot be declined; keeping it";
+      kept.push_back(std::move(group));
     } else {
       LOGS_NEURON(INFO) << "Declining partition of " << group.size()
                         << " node(s); the Neuron compiler cannot build it ("
