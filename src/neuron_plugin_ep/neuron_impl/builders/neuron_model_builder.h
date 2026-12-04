@@ -132,6 +132,38 @@ class ModelBuilder {
                             uint32_t half);
   void SetSynthSeqlensName(const std::string& name);
 
+  // EPContext support for host-computed (synth) inputs.  A compiled network
+  // with synth inputs cannot be described by its ONNX inputs alone: the cached
+  // DLA takes the synth tensors as inputs, and the host needs their kinds, the
+  // rotary tables and the seqlens input to fill them.  SerializeHostInputs
+  // records all of that (empty string when the model has no synth inputs);
+  // the result goes into the EPContext node's "notes" attribute and is read
+  // back when the node is restored.
+  static std::string SerializeHostInputs(const neuron::wrapper::Model& model);
+  // EPContext node inputs for `model`: its real inputs in network order, plus
+  // the seqlens input when synth inputs exist (synth inputs themselves are not
+  // ONNX tensors and are left out).
+  static std::vector<std::string> EpContextInputs(const neuron::wrapper::Model& model);
+
+  // Host-input record parsed from an EPContext node's "notes" (restore only).
+  struct HostInputRecord {
+    struct Entry {
+      std::string name;
+      bool synth{false};
+      int kind{0};                       // wrapper::Model::SynthInput::Kind
+      int32_t type{0};                   // neuron::wrapper::Type
+      float scale{0.0f};
+      int32_t zero_point{0};
+      std::vector<uint32_t> dims;
+    };
+    std::vector<Entry> network_inputs;   // the cached network's input order
+    std::string seqlens;
+    uint32_t rotary_half{0};
+    std::vector<float> rotary_cos, rotary_sin;
+  };
+  static NeuronStatus ParseHostInputs(const std::string& notes, HostInputRecord& rec,
+                                      bool& present);
+
   void AddInitializerToSkip(const std::string& tensor_name);
   // Excludes a graph input from Neuron model registration.
   void AddInputToSkip(const std::string& tensor_name);
@@ -261,6 +293,12 @@ class ModelBuilder {
   NeuronStatus AddOperations();
   NeuronStatus RegisterModelOutputs();
   NeuronStatus OrderIoLikeDlaNode(const onnx::NodeProto& node);
+
+  // Input names in the cached network's order (record order when present).
+  std::vector<std::string> RestoredInputOrder(const onnx::NodeProto& node) const;
+  NeuronStatus RegisterRestoredSynthInputs();
+  HostInputRecord host_inputs_;
+  bool has_host_inputs_{false};
 
   NeuronStatus SetOperandValue(uint32_t index, neuron::wrapper::Model::NNMemory* memory,
                                 size_t size, size_t offset);

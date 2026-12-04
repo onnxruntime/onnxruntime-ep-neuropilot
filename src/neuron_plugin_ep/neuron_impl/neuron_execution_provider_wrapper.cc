@@ -1710,6 +1710,7 @@ OrtStatus* NeuronWrapper_Compile(
   // the EPContext node the same inputs/outputs the Neuron model actually has.
   std::vector<std::string> ctx_partition_names;
   std::vector<std::vector<std::string>> ctx_input_names, ctx_output_names;
+  std::vector<std::string> ctx_notes;  // host-input record per partition ("" if none)
 
   std::vector<std::filesystem::path> compiled_dla_paths;
   if (can_store_dla) {
@@ -1810,9 +1811,45 @@ OrtStatus* NeuronWrapper_Compile(
     }
 
     if (can_store_dla) {
+      // The EPContext node must describe the partition in ONNX terms: every
+      // input has to be a tensor of the graph.  Host-computed (synth) inputs are
+      // not, so they go into the notes record instead and seqlens takes their
+      // place.  Refuse anything else up front with a clear message rather than
+      // letting ORT fail while writing the context model.
+      std::unordered_set<std::string> fused_inputs;
+      {
+        size_t in_count = 0;
+        ort_api->Node_GetNumInputs(fused_nodes[i], &in_count);
+        std::vector<const OrtValueInfo*> ins(in_count);
+        ort_api->Node_GetInputs(fused_nodes[i], ins.data(), in_count);
+        for (const auto* vi : ins) {
+          const char* n = nullptr;
+          if (vi && ort_api->GetValueInfoName(vi, &n) == nullptr && n) fused_inputs.insert(n);
+        }
+      }
+      std::vector<std::string> ctx_inputs = onnxruntime::neuron::ModelBuilder::EpContextInputs(*model);
+      for (const auto& n : ctx_inputs) {
+        if (!fused_inputs.count(n)) {
+          return ort_api->CreateStatus(ORT_EP_FAIL, ("NeuronEP: cannot write EPContext for partition " +
+              fused_name + ": network input '" + n + "' is not an input of the ONNX partition and "
+              "is not a recorded host-computed input").c_str());
+        }
+      }
+      std::string notes = onnxruntime::neuron::ModelBuilder::SerializeHostInputs(*model);
+      if (!notes.empty()) {
+        // Round-trip check: what the restore will read must match this network.
+        onnxruntime::neuron::ModelBuilder::HostInputRecord rec;
+        bool present = false;
+        auto ps = onnxruntime::neuron::ModelBuilder::ParseHostInputs(notes, rec, present);
+        if (!ps.IsOK() || !present || rec.network_inputs.size() != model->GetInputs().size()) {
+          return ort_api->CreateStatus(ORT_EP_FAIL, ("NeuronEP: cannot record host-computed inputs "
+              "of partition " + fused_name + (ps.IsOK() ? std::string() : ": " + ps.ErrorMessage())).c_str());
+        }
+      }
       ctx_partition_names.push_back(fused_name);
-      ctx_input_names.push_back(model->GetInputs());
+      ctx_input_names.push_back(std::move(ctx_inputs));
       ctx_output_names.push_back(model->GetOutputs());
+      ctx_notes.push_back(std::move(notes));
     }
 
     state->neuron_models.emplace(fused_name, std::move(model));
@@ -1842,7 +1879,7 @@ OrtStatus* NeuronWrapper_Compile(
         *ort_api, *state->model_editor_api, ctx_partition_names,
         ctx_input_names, ctx_output_names,
         ep_context_nodes, state->neuron_version, compiled_dla_paths,
-        context_model_path, state->context_embed_mode);
+        context_model_path, state->context_embed_mode, ctx_notes);
     for (const auto& p : compiled_dla_paths) {
       std::error_code ec;
       std::filesystem::remove(p, ec);

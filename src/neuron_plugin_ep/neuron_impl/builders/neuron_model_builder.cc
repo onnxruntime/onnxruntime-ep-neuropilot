@@ -16,6 +16,9 @@
 #include "neuron_model_builder.h"
 
 #include <algorithm>
+#include <cstring>
+#include <iomanip>
+#include <sstream>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -165,14 +168,177 @@ void ModelBuilder::AddInitializerToSkip(const std::string& tensor_name) {
 // ---------------------------------------------------------------------------
 NeuronStatus ModelBuilder::ComposeNeuronModel() {
   NEURON_RETURN_STATUS_ON_ERROR(neuron_.NeuronModel_create(&neuron_model_->model_));
+  const onnx::NodeProto* dla_node =
+      (ctx_.graph.node_size() == 1 && IsValidDlaNode(ctx_.graph.node(0))) ? &ctx_.graph.node(0)
+                                                                            : nullptr;
+  if (dla_node) {
+    // A cached network with host-computed inputs: restore their record.  The
+    // seqlens input feeds only the host fill, so it is not a network input.
+    NEURON_RETURN_IF_ERROR(ParseHostInputs(
+        NeuronGraphContext::GetAttrString(*dla_node, NOTES, ""), host_inputs_, has_host_inputs_));
+    if (has_host_inputs_) skipped_inputs_.insert(host_inputs_.seqlens);
+  }
   PreprocessInitializers();
   PreprocessActivations();
   NEURON_RETURN_IF_ERROR(RegisterInitializers());
   NEURON_RETURN_IF_ERROR(RegisterModelInputs(/*add_new_operand*/ true));
+  if (has_host_inputs_) NEURON_RETURN_IF_ERROR(RegisterRestoredSynthInputs());
   NEURON_RETURN_IF_ERROR(AddOperations());
   NEURON_RETURN_IF_ERROR(RegisterModelOutputs());
-  if (ctx_.graph.node_size() == 1 && IsValidDlaNode(ctx_.graph.node(0)))
-    NEURON_RETURN_IF_ERROR(OrderIoLikeDlaNode(ctx_.graph.node(0)));
+  if (dla_node) NEURON_RETURN_IF_ERROR(OrderIoLikeDlaNode(*dla_node));
+  return NeuronStatus::OK();
+}
+
+// ---------------------------------------------------------------------------
+// Host-computed (synth) inputs in EPContext models
+//
+// Record format (text, one item per line), stored in the EPContext "notes":
+//   neuron_host_inputs v1
+//   seqlens <name>
+//   in r <name>                                       real input, network order
+//   in s <name> <kind> <type> <scale> <zp> <rank> <dims...>   synth input
+//   rotary <half> <count>
+//   cos <count x 8-hex-digit IEEE-754 floats>
+//   sin <count x 8-hex-digit IEEE-754 floats>
+// Floats are written as their bit patterns so the round trip is exact.
+// ---------------------------------------------------------------------------
+namespace {
+constexpr const char* kHostInputsTag = "neuron_host_inputs v1";
+
+void WriteFloatBits(std::ostringstream& os, float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, sizeof(u));
+  os << std::hex << std::setw(8) << std::setfill('0') << u << std::dec << std::setfill(' ');
+}
+
+bool ReadFloatBits(std::istringstream& is, float& f) {
+  std::string tok;
+  if (!(is >> tok) || tok.size() != 8) return false;
+  uint32_t u = static_cast<uint32_t>(std::stoul(tok, nullptr, 16));
+  std::memcpy(&f, &u, sizeof(f));
+  return true;
+}
+
+const neuron::wrapper::Model::SynthInput* FindSynth(const neuron::wrapper::Model& model,
+                                                    const std::string& name) {
+  for (const auto& si : model.GetSynthInputs())
+    if (si.name == name) return &si;
+  return nullptr;
+}
+}  // namespace
+
+std::string ModelBuilder::SerializeHostInputs(const neuron::wrapper::Model& model) {
+  if (model.GetSynthInputs().empty()) return {};
+  std::ostringstream os;
+  os << kHostInputsTag << "\n";
+  os << "seqlens " << model.GetSeqlensInputName() << "\n";
+  for (const auto& name : model.GetInputs()) {
+    const auto* si = FindSynth(model, name);
+    if (!si) {
+      os << "in r " << name << "\n";
+      continue;
+    }
+    const auto& t = model.GetInputType(name);
+    os << "in s " << name << ' ' << static_cast<int>(si->kind) << ' '
+       << static_cast<int32_t>(t.type) << ' ';
+    WriteFloatBits(os, t.operandType.scale);
+    os << ' ' << t.operandType.zeroPoint << ' ' << t.dimensions.size();
+    for (auto d : t.dimensions) os << ' ' << d;
+    os << "\n";
+  }
+  const auto& cos = model.GetRotaryCos();
+  const auto& sin = model.GetRotarySin();
+  os << "rotary " << model.GetRotaryHalf() << ' ' << cos.size() << "\n";
+  os << "cos";
+  for (float f : cos) { os << ' '; WriteFloatBits(os, f); }
+  os << "\nsin";
+  for (float f : sin) { os << ' '; WriteFloatBits(os, f); }
+  os << "\n";
+  return os.str();
+}
+
+std::vector<std::string> ModelBuilder::EpContextInputs(const neuron::wrapper::Model& model) {
+  std::vector<std::string> names;
+  for (const auto& name : model.GetInputs())
+    if (!FindSynth(model, name)) names.push_back(name);
+  const auto& seqlens = model.GetSeqlensInputName();
+  if (!model.GetSynthInputs().empty() && !seqlens.empty() &&
+      std::find(names.begin(), names.end(), seqlens) == names.end())
+    names.push_back(seqlens);
+  return names;
+}
+
+NeuronStatus ModelBuilder::ParseHostInputs(const std::string& notes, HostInputRecord& rec,
+                                           bool& present) {
+  present = false;
+  rec = HostInputRecord{};
+  const std::string tag = kHostInputsTag;
+  if (notes.compare(0, tag.size(), tag) != 0) return NeuronStatus::OK();  // no record
+  std::istringstream lines(notes);
+  std::string line;
+  std::getline(lines, line);  // tag
+  size_t cos_count = 0;
+  try {
+    while (std::getline(lines, line)) {
+      if (line.empty()) continue;
+      std::istringstream is(line);
+      std::string key;
+      is >> key;
+      if (key == "seqlens") {
+        is >> rec.seqlens;
+      } else if (key == "in") {
+        std::string kind_tag;
+        HostInputRecord::Entry e;
+        is >> kind_tag >> e.name;
+        e.synth = kind_tag == "s";
+        if (e.synth) {
+          size_t rank = 0;
+          is >> e.kind >> e.type;
+          NEURON_RETURN_IF_NOT(ReadFloatBits(is, e.scale), "host inputs: bad scale");
+          is >> e.zero_point >> rank;
+          e.dims.resize(rank);
+          for (auto& d : e.dims) is >> d;
+        }
+        NEURON_RETURN_IF_NOT(!is.fail() && !e.name.empty(), "host inputs: bad input line");
+        rec.network_inputs.push_back(std::move(e));
+      } else if (key == "rotary") {
+        is >> rec.rotary_half >> cos_count;
+      } else if (key == "cos" || key == "sin") {
+        auto& v = key == "cos" ? rec.rotary_cos : rec.rotary_sin;
+        v.resize(cos_count);
+        for (auto& f : v)
+          NEURON_RETURN_IF_NOT(ReadFloatBits(is, f), "host inputs: bad rotary table");
+      }
+    }
+  } catch (const std::exception& e) {
+    return NeuronStatus{false, MakeNeuronString("host inputs: ", e.what())};
+  }
+  NEURON_RETURN_IF_NOT(!rec.seqlens.empty() && !rec.network_inputs.empty() &&
+                           rec.rotary_cos.size() == cos_count &&
+                           rec.rotary_sin.size() == cos_count,
+                       "host inputs: incomplete record in EPContext notes");
+  present = true;
+  return NeuronStatus::OK();
+}
+
+std::vector<std::string> ModelBuilder::RestoredInputOrder(const onnx::NodeProto& node) const {
+  if (!has_host_inputs_) return {node.input().begin(), node.input().end()};
+  std::vector<std::string> names;
+  for (const auto& e : host_inputs_.network_inputs) names.push_back(e.name);
+  return names;
+}
+
+NeuronStatus ModelBuilder::RegisterRestoredSynthInputs() {
+  for (const auto& e : host_inputs_.network_inputs) {
+    if (!e.synth) continue;
+    const neuron::wrapper::OperandType type(static_cast<neuron::wrapper::Type>(e.type), e.dims,
+                                            e.scale, e.zero_point);
+    uint32_t index = 0;
+    NEURON_RETURN_IF_ERROR(AddSynthModelInput(
+        e.name, type, static_cast<neuron::wrapper::Model::SynthInput::Kind>(e.kind), index));
+  }
+  SetSynthRotaryTables(host_inputs_.rotary_cos, host_inputs_.rotary_sin, host_inputs_.rotary_half);
+  SetSynthSeqlensName(host_inputs_.seqlens);
   return NeuronStatus::OK();
 }
 
@@ -202,7 +368,7 @@ NeuronStatus ModelBuilder::OrderIoLikeDlaNode(const onnx::NodeProto& node) {
     model_names = std::move(names);
     return NeuronStatus::OK();
   };
-  NEURON_RETURN_IF_ERROR(reorder(node.input(), input_index_vec_, neuron_model_->input_names_));
+  NEURON_RETURN_IF_ERROR(reorder(RestoredInputOrder(node), input_index_vec_, neuron_model_->input_names_));
   NEURON_RETURN_IF_ERROR(reorder(node.output(), output_index_vec_, neuron_model_->output_names_));
   return NeuronStatus::OK();
 }
@@ -1345,7 +1511,7 @@ NeuronStatus ModelBuilder::AddDlaOperation(const onnx::NodeProto& node,
 
   const auto& operand_indices = GetOperandIndices();
   std::vector<uint32_t> input_indices;
-  for (const auto& inp : node.input())
+  for (const auto& inp : RestoredInputOrder(node))  // the cached network's input order
     input_indices.push_back(operand_indices.at(inp));
 
   uint32_t dla_index;

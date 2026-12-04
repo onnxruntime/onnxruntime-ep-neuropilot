@@ -27,6 +27,9 @@ inline const std::string EMBED_MODE     = "embed_mode";
 inline const std::string EP_SDK_VER     = "ep_sdk_version";
 inline const std::string PARTITION_NAME = "partition_name";
 inline const std::string ADAPTER_DLA    = "adapter_dla";
+// Schema attribute "notes" carries the partition's host-computed input record
+// (see ModelBuilder::SerializeHostInputs); empty when it has none.
+inline const std::string NOTES          = "notes";
 
 // DLA extension names / codes.
 inline constexpr const char* RESTORE_DLA_EXTENSION_NAME = "com.mediatek.compiled_network";
@@ -113,7 +116,8 @@ NeuronStatus CreateEpContextNodes(
     const NeuronRuntimeVersion& neuron_version,
     const std::vector<std::filesystem::path>& compiled_dla_paths,
     const std::filesystem::path& context_model_path,
-    bool context_embed_mode);
+    bool context_embed_mode,
+    const std::vector<std::string>& partition_notes);
 
 // Resolves where ORT will write the context model, which is what the sidecar
 // .bin is placed next to: the user's ep.context_file_path when set, otherwise
