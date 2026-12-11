@@ -74,7 +74,7 @@ bool QuantizeLinearOpBuilder::HasSupportedInputsImpl(
   }
   // y (output 0): int8 or uint8
   if (!IsTypeSupported(node, ctx, 0, /*is_input*/ false,
-                       {onnx::TensorProto::INT8, onnx::TensorProto::UINT8})) {
+                       {onnx::TensorProto::INT8, onnx::TensorProto::UINT8, onnx::TensorProto::INT16})) {
     return false;
   }
   return true;

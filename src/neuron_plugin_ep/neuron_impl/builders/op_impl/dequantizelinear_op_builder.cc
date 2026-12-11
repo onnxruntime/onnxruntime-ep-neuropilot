@@ -70,6 +70,7 @@ bool DequantizeLinearOpBuilder::HasSupportedInputsImpl(
   if (!IsTypeSupported(node, ctx, 0, /*is_input*/ true,
                        {onnx::TensorProto::INT8,
                         onnx::TensorProto::UINT8,
+                        onnx::TensorProto::INT16,
                         onnx::TensorProto::INT32})) {
     return false;
   }

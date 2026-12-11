@@ -89,10 +89,20 @@ static bool ShouldLowerAsBatchedFullyConnected(const onnx::NodeProto& node,
                                                const NeuronGraphContext& ctx) {
   if (node.op_type() != "MatMul" || node.input_size() < 2) return false;
   const auto* b = ctx.GetInitializer(node.input(1));
-  if (b == nullptr ||
-      (b->data_type() != onnx::TensorProto::FLOAT && b->data_type() != onnx::TensorProto::FLOAT16) ||
-      b->dims_size() < 3)
+  if (b == nullptr) {
+    // QDQ: B is a per-tensor int8/uint8 constant behind a DequantizeLinear, in a group with quantized A and output
+    const auto* qdq = ctx.GetQDQGroup(node.output(0));
+    const std::string b_name = ResolveConstantMatMulB(node, ctx);
+    if (b_name.empty() || !qdq || qdq->input_quant_params.size() < 2 || !qdq->input_quant_params[0].has_value() ||
+        !qdq->input_quant_params[1].has_value() || qdq->input_quant_params[1]->IsPerChannel() ||
+        !qdq->output_quant_params.has_value())
+      return false;
+    b = ctx.GetInitializer(b_name);
+    if (b->data_type() != onnx::TensorProto::INT8 && b->data_type() != onnx::TensorProto::UINT8) return false;
+  } else if (b->data_type() != onnx::TensorProto::FLOAT && b->data_type() != onnx::TensorProto::FLOAT16) {
     return false;
+  }
+  if (b->dims_size() < 3) return false;
   const Shape a_shape = ctx.GetShape(node.input(0));
   const size_t rank = a_shape.size();
   if (rank != static_cast<size_t>(b->dims_size())) return false;
@@ -185,7 +195,7 @@ void MatMulOpBuilder::AddInitializersToSkip(ModelBuilder& model_builder,
   }
   // The per-batch FULLY_CONNECTED route adds each slice of B itself (transposed).
   if (ShouldLowerAsBatchedFullyConnected(node, ctx)) {
-    model_builder.AddInitializerToSkip(node.input(1));
+    model_builder.AddInitializerToSkip(ResolveConstantMatMulB(node, ctx));
   }
 }
 
@@ -377,13 +387,27 @@ NeuronStatus MatMulOpBuilder::BuildConstBFullyConnected(
     } else {
       b_scale      = bqp.scale;
       b_zero_point = bqp.zero_point;
-      b_type = bqp.IsSigned() ? Type::TENSOR_QUANT8_ASYMM_SIGNED : Type::TENSOR_QUANT8_ASYMM;
+      if (bqp.quant_type == onnx::TensorProto::INT4) {
+        // Per-tensor symmetric int4 weights (W4A8 / W4A16): the Neuron adapter
+        // rejects per-channel int4, so a model keeps per-column scales in a Mul
+        // after this MatMul.
+        NEURON_RETURN_IF_NOT(b_zero_point == 0, "QDQMatMul: int4 B must be symmetric (zp 0)");
+        b_type = Type::TENSOR_QUANT4_ASYMM_SIGNED;
+      } else {
+        b_type = bqp.IsSigned() ? Type::TENSOR_QUANT8_ASYMM_SIGNED : Type::TENSOR_QUANT8_ASYMM;
+      }
     }
     if (qdq->output_quant_params.has_value()) {
       y_scale      = qdq->output_quant_params->scale;
       y_zero_point = qdq->output_quant_params->zero_point;
-      out_type = qdq->output_quant_params->IsSigned() ? Type::TENSOR_QUANT8_ASYMM_SIGNED
-                                                       : Type::TENSOR_QUANT8_ASYMM;
+      if (qdq->output_quant_params->Is16Bit()) {
+        NEURON_RETURN_IF_NOT(qdq->output_quant_params->quant_type == onnx::TensorProto::INT16 && y_zero_point == 0,
+                              "QDQMatMul: 16-bit output must be symmetric int16");
+        out_type = Type::TENSOR_QUANT16_SYMM;
+      } else {
+        out_type = qdq->output_quant_params->IsSigned() ? Type::TENSOR_QUANT8_ASYMM_SIGNED
+                                                         : Type::TENSOR_QUANT8_ASYMM;
+      }
     }
   }
 
@@ -401,10 +425,48 @@ NeuronStatus MatMulOpBuilder::BuildConstBFullyConnected(
     const OperandType onnx_b_operand_type(b_type, onnx_b_shape, std::move(pc_params));
     NEURON_RETURN_IF_ERROR(AddInitializerTransposed(model_builder, onnx_b_operand_type,
                                                     actual_b_name, /*is_per_tensor_u8s8=*/false));
+  } else if (b_type == Type::TENSOR_QUANT4_ASYMM_SIGNED) {
+    // ONNX packs int4 two per byte (low nibble first) in [K, N]; the adapter
+    // takes one value per byte, transposed to FC's [N, K].
+    const auto& tensor = *model_builder.GetInitializerTensors().at(actual_b_name);
+    const auto* src = reinterpret_cast<const uint8_t*>(op_builder_helpers::GetRawInitializerData(tensor));
+    NEURON_RETURN_IF_NOT(src != nullptr, "QDQMatMul: no data for int4 B ", actual_b_name);
+    std::vector<uint8_t> buffer(static_cast<size_t>(k_dim) * n_dim);
+    for (uint32_t k = 0; k < k_dim; ++k) {
+      for (uint32_t n = 0; n < n_dim; ++n) {
+        const size_t i = static_cast<size_t>(k) * n_dim + n;
+        int v = (src[i / 2] >> ((i & 1) * 4)) & 0xF;
+        if (v > 7) v -= 16;
+        buffer[static_cast<size_t>(n) * k_dim + k] = static_cast<uint8_t>(static_cast<int8_t>(v));
+      }
+    }
+    const OperandType b_operand_type(b_type, Shape{n_dim, k_dim}, b_scale, 0);
+    NEURON_RETURN_IF_ERROR(model_builder.AddOperandFromPersistMemoryBuffer(actual_b_name, buffer.data(),
+                                                                           b_operand_type));
   } else {
     const OperandType onnx_b_operand_type(b_type, onnx_b_shape, b_scale, b_zero_point);
     NEURON_RETURN_IF_ERROR(AddInitializerTransposed(model_builder, onnx_b_operand_type,
                                                     actual_b_name, /*is_per_tensor_u8s8=*/false));
+  }
+
+  // The MDLA's FC with int4 weights ignores a non-zero input zero point (its results are garbage, cosine ~0,
+  // while zero point 0 is exact): feed it a zero-point-0 int8 copy of A, made once per A and shared by every
+  // int4 FC reading it.  uint8 zero point 128 keeps the scale (exact); other zero points widen it to fit.
+  std::string a_in = input1;
+  if (b_type == Type::TENSOR_QUANT4_ASYMM_SIGNED && a_zero_point != 0) {
+    const Type a_type = operand_types.at(input1).type;
+    NEURON_RETURN_IF_NOT(a_type == Type::TENSOR_QUANT8_ASYMM || a_type == Type::TENSOR_QUANT8_ASYMM_SIGNED,
+                         "QDQMatMul: int4 weights need a quant8 A with zero point 0, got A type ", static_cast<int>(a_type),
+                         " zero point ", a_zero_point);
+    const int32_t lo = a_type == Type::TENSOR_QUANT8_ASYMM ? 0 : -128;
+    const float widen = std::max({1.0f, (a_zero_point - lo) / 128.0f, (lo + 255 - a_zero_point) / 127.0f});
+    a_in = input1 + "/int4_zp0";
+    if (!operand_indices.count(a_in)) {
+      NEURON_RETURN_IF_ERROR(op_builder_helpers::AddRequantize(model_builder, input1, a_scale * widen, 0, a_in,
+                                                               onnx::TensorProto::INT8));
+    }
+    a_scale *= widen;
+    a_zero_point = 0;
   }
 
   // A: FC wants [rows, input_size]; flatten every leading dim of a rank > 2 A.
@@ -412,10 +474,10 @@ NeuronStatus MatMulOpBuilder::BuildConstBFullyConnected(
   const bool need_reshape = a_shape.size() != 2;
   uint32_t rows = 1;
   for (size_t i = 0; i + 1 < a_shape.size(); ++i) rows *= a_shape[i];
-  std::string fc_in = input1;
+  std::string fc_in = a_in;
   if (need_reshape) {
     fc_in = model_builder.GetUniqueName(node.name() + "/fc_in");
-    NEURON_RETURN_IF_ERROR(model_builder.AddReshape(input1, {rows, k_dim}, fc_in));
+    NEURON_RETURN_IF_ERROR(model_builder.AddReshape(a_in, {rows, k_dim}, fc_in));
   }
 
   // Zero bias in the type FC requires.
@@ -478,7 +540,9 @@ NeuronStatus MatMulOpBuilder::BuildConstBBatchedFullyConnected(
 
   const std::string& a = node.input(0);
   const std::string& output = node.output(0);
-  const onnx::TensorProto& b = *ctx.GetInitializer(node.input(1));
+  const auto* b_direct = ctx.GetInitializer(node.input(1));
+  const bool quant = b_direct == nullptr;  // QDQ (see ShouldLowerAsBatchedFullyConnected)
+  const onnx::TensorProto& b = quant ? *ctx.GetInitializer(ResolveConstantMatMulB(node, ctx)) : *b_direct;
   const Shape a_shape = ctx.GetShape(a);
   const size_t rank = a_shape.size();
   const uint32_t m = a_shape[rank - 2];
@@ -494,15 +558,42 @@ NeuronStatus MatMulOpBuilder::BuildConstBBatchedFullyConnected(
   out_shape.push_back(n);
 
   const bool b_fp16 = b.data_type() == onnx::TensorProto::FLOAT16;
-  const Type b_op_type = b_fp16 ? Type::TENSOR_FLOAT16 : Type::TENSOR_FLOAT32;
-  const size_t b_elem = b_fp16 ? sizeof(uint16_t) : sizeof(float);
-  const auto* b_data = static_cast<const uint8_t*>(GetRawInitializerData(b));
-  NEURON_RETURN_IF_NOT(b_data != nullptr, "MatMul: constant B '", node.input(1), "' has no data");
+  const Type b_op_type = quant ? operand_types.at(a).type : (b_fp16 ? Type::TENSOR_FLOAT16 : Type::TENSOR_FLOAT32);
+  const size_t b_elem = quant ? 1 : (b_fp16 ? sizeof(uint16_t) : sizeof(float));
+  const auto* b_raw = static_cast<const uint8_t*>(GetRawInitializerData(b));
+  NEURON_RETURN_IF_NOT(b_raw != nullptr, "MatMul: constant B '", node.input(1), "' has no data");
   const Type out_type = operand_types.at(a).type;
   const int32_t fuse_code = model_builder.FindActivation(node, ctx);
 
+  // Quantized: the weights take A's signedness (FULLY_CONNECTED needs input and weight of one quant8 type), int8
+  // <-> uint8 by +-128 on values and zero point (exact); int32 zero bias at a_scale * b_scale; output at the Q params.
+  float b_scale = 0.0f, y_scale = 0.0f;
+  int32_t b_zp = 0, y_zp = 0;
+  std::vector<uint8_t> b_conv;
+  const uint8_t* b_data = b_raw;
+  if (quant) {
+    const auto* qdq = ctx.GetQDQGroup(node.output(0));
+    b_scale = qdq->input_quant_params[1]->scale;
+    b_zp = qdq->input_quant_params[1]->zero_point;
+    y_scale = qdq->output_quant_params->scale;
+    y_zp = qdq->output_quant_params->zero_point;
+    const bool a_signed = out_type == Type::TENSOR_QUANT8_ASYMM_SIGNED;
+    const bool b_signed = b.data_type() == onnx::TensorProto::INT8;
+    const size_t total = static_cast<size_t>(b_batch) * k * n;
+    if (a_signed != b_signed) {
+      b_conv.resize(total);
+      for (size_t i = 0; i < total; ++i) b_conv[i] = static_cast<uint8_t>(b_raw[i] ^ 0x80);  // +-128 mod 256
+      b_zp += b_signed ? 128 : -128;
+      b_data = b_conv.data();
+    }
+  }
+
   const std::string bias = model_builder.GetUniqueName(node.name() + "/zero_bias");
-  {
+  if (quant) {
+    const std::vector<int32_t> zeros(n, 0);
+    NEURON_RETURN_IF_ERROR(model_builder.AddOperandFromPersistMemoryBuffer(
+        bias, zeros.data(), OperandType(Type::TENSOR_INT32, Shape{n}, operand_types.at(a).operandType.scale * b_scale, 0)));
+  } else {
     const std::vector<uint8_t> zeros(static_cast<size_t>(n) * b_elem, 0);  // all-zero bits are 0 in fp32 and fp16
     NEURON_RETURN_IF_ERROR(model_builder.AddOperandFromPersistMemoryBuffer(
         bias, zeros.data(), OperandType(b_op_type, Shape{n})));
@@ -520,7 +611,7 @@ NeuronStatus MatMulOpBuilder::BuildConstBBatchedFullyConnected(
         std::memcpy(&transposed[(static_cast<size_t>(c) * k + r) * b_elem],
                     &src[(static_cast<size_t>(r) * n + c) * b_elem], b_elem);
     NEURON_RETURN_IF_ERROR(model_builder.AddOperandFromPersistMemoryBuffer(
-        weight, transposed.data(), OperandType(b_op_type, Shape{n, k})));
+        weight, transposed.data(), quant ? OperandType(b_op_type, Shape{n, k}, b_scale, b_zp) : OperandType(b_op_type, Shape{n, k})));
 
     std::vector<uint32_t> input_indices{operand_indices.at(in), operand_indices.at(weight),
                                         operand_indices.at(bias)};
@@ -528,7 +619,7 @@ NeuronStatus MatMulOpBuilder::BuildConstBBatchedFullyConnected(
     const Shape fc_shape{rows, n};
     shaper.AddShape(out, fc_shape);
     return model_builder.AddOperation(NEURON_FULLY_CONNECTED, input_indices, {out},
-                                      {OperandType(out_type, fc_shape)});
+                                      {quant ? OperandType(out_type, fc_shape, y_scale, y_zp) : OperandType(out_type, fc_shape)});
   };
 
   if (b_batch == 1) {
@@ -565,8 +656,9 @@ NeuronStatus MatMulOpBuilder::BuildConstBBatchedFullyConnected(
   const std::string joined = model_builder.GetUniqueName(node.name() + "/joined");
   const Shape joined_shape{a_batch, m, n};
   shaper.AddShape(joined, joined_shape);
-  NEURON_RETURN_IF_ERROR(model_builder.AddOperation(NEURON_CONCATENATION, concat_indices, {joined},
-                                                    {OperandType(out_type, joined_shape)}));
+  NEURON_RETURN_IF_ERROR(model_builder.AddOperation(
+      NEURON_CONCATENATION, concat_indices, {joined},
+      {quant ? OperandType(out_type, joined_shape, y_scale, y_zp) : OperandType(out_type, joined_shape)}));
   return model_builder.AddReshape(joined, out_shape, output);
 }
 

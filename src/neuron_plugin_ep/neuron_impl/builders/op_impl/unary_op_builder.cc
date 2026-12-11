@@ -120,12 +120,24 @@ NeuronStatus UnaryOpBuilder::AddToModelBuilderImpl(ModelBuilder& model_builder,
     y_zero_point = qdq->output_quant_params->zero_point;
   }
 
+  // A QDQ Sigmoid whose Q node has other parameters than the fixed 1/256: LOGISTIC into a temporary, then
+  // requantize to the Q node's parameters, which its consumers read.
+  const auto* out_qdq = (op_code == NEURON_LOGISTIC && output_is_quantized) ? ctx.GetQDQGroup(output) : nullptr;
+  const bool requant = out_qdq && out_qdq->output_quant_params.has_value() &&
+                       (out_qdq->output_quant_params->scale != y_scale ||
+                        out_qdq->output_quant_params->zero_point != y_zero_point);
+  const std::string op_out = requant ? model_builder.GetUniqueName(output + "/logistic") : output;
+  if (requant) shaper.AddShape(op_out, shaper[output]);
+
   std::vector<uint32_t> input_indices;
   input_indices.push_back(operand_indices.at(input));
   const OperandType output_operand_type(operand_types.at(input).type, shaper[output],
                                         y_scale, y_zero_point);
   NEURON_RETURN_IF_ERROR(model_builder.AddOperation(op_code, input_indices,
-                                                     {output}, {output_operand_type}));
+                                                     {op_out}, {output_operand_type}));
+  if (requant)
+    return op_builder_helpers::AddRequantize(model_builder, op_out, out_qdq->output_quant_params->scale,
+                                             out_qdq->output_quant_params->zero_point, output);
   return NeuronStatus::OK();
 }
 bool UnaryOpBuilder::HasSupportedInputsImpl(const onnx::NodeProto& node,

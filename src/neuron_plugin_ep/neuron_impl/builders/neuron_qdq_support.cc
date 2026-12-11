@@ -50,6 +50,45 @@ static std::vector<int32_t> ReadIntArray(const onnx::TensorProto& tp) {
     result.assign(tp.int32_data().begin(), tp.int32_data().end());
     return result;
   }
+  // INT4 / UINT4: two elements per byte, low nibble first (raw_data, or one
+  // packed byte per int32_data entry).
+  if (dt == onnx::TensorProto::INT4 || dt == onnx::TensorProto::UINT4) {
+    size_t count = 1;
+    for (auto d : tp.dims()) count *= static_cast<size_t>(d);
+    std::vector<uint8_t> bytes;
+    if (!tp.raw_data().empty()) {
+      bytes.assign(tp.raw_data().begin(), tp.raw_data().end());
+    } else {
+      for (int v : tp.int32_data()) bytes.push_back(static_cast<uint8_t>(v & 0xFF));
+    }
+    if (bytes.size() * 2 < count) return result;
+    result.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+      int32_t nib = (bytes[i / 2] >> ((i & 1) * 4)) & 0xF;
+      if (dt == onnx::TensorProto::INT4 && nib > 7) nib -= 16;
+      result[i] = nib;
+    }
+    return result;
+  }
+  // INT16 / UINT16: two bytes per element in raw_data, else int32_data.
+  if (dt == onnx::TensorProto::INT16 || dt == onnx::TensorProto::UINT16) {
+    if (!tp.raw_data().empty()) {
+      const size_t n = tp.raw_data().size() / 2;
+      result.resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        uint16_t u;
+        std::memcpy(&u, tp.raw_data().data() + 2 * i, 2);
+        result[i] = dt == onnx::TensorProto::INT16 ? static_cast<int32_t>(static_cast<int16_t>(u))
+                                                   : static_cast<int32_t>(u);
+      }
+    } else {
+      for (int v : tp.int32_data()) {
+        result.push_back(dt == onnx::TensorProto::INT16 ? static_cast<int32_t>(static_cast<int16_t>(v & 0xFFFF))
+                                                        : static_cast<int32_t>(v & 0xFFFF));
+      }
+    }
+    return result;
+  }
   if (!tp.raw_data().empty()) {
     if (dt == onnx::TensorProto::INT32) {
       const size_t n = tp.raw_data().size() / 4;
@@ -173,7 +212,8 @@ bool ReadQuantParam(const onnx::NodeProto&    node,
           if (init) elem_type = init->data_type();
         }
         if (elem_type == onnx::TensorProto::INT8 ||
-            elem_type == onnx::TensorProto::INT16) {
+            elem_type == onnx::TensorProto::INT16 ||
+            elem_type == onnx::TensorProto::INT4) {
           out.quant_type = elem_type;
         }
         // UINT8 and others keep the default.
@@ -370,7 +410,10 @@ void DetectQDQGroups(
 
     // Reject if DQ-absorbed inputs would be mixed with non-DQ float inputs
     // (incl. float initializers), which Neuron equally rejects.
-    if (found_dq && !is_gqa) {
+    // LayerNormalization is lowered as float maths between a DEQUANTIZE and a
+    // QUANTIZE, so a float gamma/beta next to DQ'd inputs is fine.
+    const bool float_inside = node.op_type() == "LayerNormalization";
+    if (found_dq && !is_gqa && !float_inside) {
       bool any_non_dq_activation = false;
       for (int j = 0; j < node.input_size() && !any_non_dq_activation; ++j) {
         const auto& inp = node.input(j);

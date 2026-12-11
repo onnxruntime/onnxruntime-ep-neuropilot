@@ -43,15 +43,36 @@ NeuronStatus ConcatOpBuilder::AddToModelBuilderImpl(
   const int node_input_size = node.input_size();
   const auto& input0 = node.input(0);
 
+  // QDQ Concat whose inputs carry different scales (the usual output of a
+  // stock QDQ quantizer): NEURON_CONCATENATION needs every input at the output's
+  // scale/zero point, so requantize the odd ones with DEQUANTIZE -> QUANTIZE.
+  std::vector<std::string> concat_inputs(node.input().begin(), node.input().end());
+  {
+    const auto t0 = operand_types.at(input0).type;
+    const bool is_q8 = t0 == Type::TENSOR_QUANT8_ASYMM || t0 == Type::TENSOR_QUANT8_ASYMM_SIGNED;
+    const auto* qdq_rq = ctx.GetQDQGroup(node.output(0));
+    if (is_q8 && qdq_rq && qdq_rq->output_quant_params.has_value()) {
+      const float out_scale = qdq_rq->output_quant_params->scale;
+      const int32_t out_zp  = qdq_rq->output_quant_params->zero_point;
+      for (auto& name : concat_inputs) {
+        const auto ot = operand_types.at(name).operandType;
+        if (ot.scale == out_scale && ot.zeroPoint == out_zp) continue;
+        const std::string rq = model_builder.GetUniqueName(name + "/concat_requant");
+        NEURON_RETURN_IF_ERROR(AddRequantize(model_builder, name, out_scale, out_zp, rq));
+        name = rq;
+      }
+    }
+  }
+
   // For uint8 non-quantized concat: verify all inputs share the same scale/zp.
-  if (operand_types.at(input0).type == Type::TENSOR_QUANT8_ASYMM) {
-    auto scale      = operand_types.at(input0).operandType.scale;
-    auto zero_point = operand_types.at(input0).operandType.zeroPoint;
+  if (operand_types.at(concat_inputs[0]).type == Type::TENSOR_QUANT8_ASYMM) {
+    auto scale      = operand_types.at(concat_inputs[0]).operandType.scale;
+    auto zero_point = operand_types.at(concat_inputs[0]).operandType.zeroPoint;
 
     NEURON_RETURN_IF_NOT(scale > 0, "NNAPI requires scale to be > 0.");
 
     for (int i = 1; i < node_input_size; i++) {
-      const auto& type = operand_types.at(node.input(i));
+      const auto& type = operand_types.at(concat_inputs[i]);
       NEURON_RETURN_IF_NOT(scale == type.operandType.scale,
                            "Input[", i, "]'s scale: ", type.operandType.scale,
                            " is different than input[0]'s scale: ", scale);
@@ -63,7 +84,7 @@ NeuronStatus ConcatOpBuilder::AddToModelBuilderImpl(
 
   std::vector<uint32_t> input_indices;
   for (int i = 0; i < node_input_size; i++) {
-    input_indices.push_back(operand_indices.at(node.input(i)));
+    input_indices.push_back(operand_indices.at(concat_inputs[i]));
   }
 
   // For QDQ-absorbed Concat, use the Q node's scale/ZP for the output so
