@@ -4,6 +4,8 @@
 #include "op_builder_helpers.h"
 
 #include <algorithm>
+#include <cstring>
+#include <cmath>
 #include <functional>
 #include <gsl/span>
 #include <optional>
@@ -891,6 +893,108 @@ NeuronStatus AddIdentityOp(ModelBuilder& model_builder, const onnx::NodeProto& n
                                         model_builder.GetShaper()[output]);
   model_builder.RegisterOperand(output, operand_indices.at(input), output_operand_type);
   return NeuronStatus::OK();
+}
+
+bool IsSymmetricPerChannelInt8(const std::optional<QuantParamTensor>& qp, int axis, int rank) {
+  if (!qp.has_value() || !qp->IsPerChannel() || qp->quant_type != onnx::TensorProto::INT8) return false;
+  const int qp_axis = qp->axis < 0 ? qp->axis + rank : qp->axis;
+  if (qp_axis != axis) return false;
+  return std::all_of(qp->per_channel_zero_points.begin(), qp->per_channel_zero_points.end(),
+                     [](int32_t z) { return z == 0; });
+}
+
+NeuronStatus AddPerChannelFullyConnectedAsConv(ModelBuilder& model_builder, const NeuronGraphContext& ctx,
+                                               const std::string& a, const onnx::TensorProto& b_weight,
+                                               bool b_is_nk, const QuantParamTensor& b_qp,
+                                               const onnx::NodeProto* bias_dq,
+                                               const QuantParamTensor& y_qp, int32_t fuse_code,
+                                               const std::string& output) {
+  auto& shaper = model_builder.GetShaper();
+  const auto& operand_types = model_builder.GetOperandTypes();
+  NEURON_RETURN_IF_NOT(b_weight.dims_size() == 2, "per-channel FC: weight must be 2-D");
+  const uint32_t n = static_cast<uint32_t>(b_is_nk ? b_weight.dims(0) : b_weight.dims(1));
+  const uint32_t k = static_cast<uint32_t>(b_is_nk ? b_weight.dims(1) : b_weight.dims(0));
+  NEURON_RETURN_IF_NOT(b_qp.per_channel_scales.size() == n, "per-channel FC: ", b_qp.per_channel_scales.size(),
+                       " weight scales for ", n, " output channels");
+  const auto a_type = operand_types.at(a);  // copy
+  NEURON_RETURN_IF_NOT(IsQuantized8(a_type.type), "per-channel FC: input '", a, "' is not quant8");
+  const float a_scale = a_type.operandType.scale;
+
+  // weights -> [N, 1, 1, K] int8, symmetric per channel along dim 0
+  const std::vector<uint8_t> raw = [&] {
+    const void* p = GetRawInitializerData(b_weight);
+    std::vector<uint8_t> v;
+    if (p) {
+      v.assign(static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + size_t{n} * k);
+    } else {
+      for (int32_t x : b_weight.int32_data()) v.push_back(static_cast<uint8_t>(x & 0xFF));
+    }
+    return v;
+  }();
+  NEURON_RETURN_IF_NOT(raw.size() == size_t{n} * k, "per-channel FC: weight has ", raw.size(), " bytes");
+  std::vector<uint8_t> w_nk(size_t{n} * k);
+  for (uint32_t o = 0; o < n; ++o)
+    for (uint32_t i = 0; i < k; ++i)
+      w_nk[size_t{o} * k + i] = b_is_nk ? raw[size_t{o} * k + i] : raw[size_t{i} * n + o];
+  const std::string w_name = model_builder.GetUniqueName(b_weight.name() + "/fc_as_conv_w");
+  const Shape w_shape{n, 1, 1, k};
+  shaper.AddShape(w_name, w_shape);
+  wrapper::OnnxDataTypeInfo w_info;
+  w_info.onnx_data_type = onnx::TensorProto::INT8;
+  w_info.scales = b_qp.per_channel_scales;
+  w_info.zero_points.assign(n, 0);
+  w_info.channel_dim = 0;
+  NEURON_RETURN_IF_ERROR(model_builder.AddOperandFromPersistMemoryBuffer(w_name, w_nk.data(), OperandType(w_info, w_shape)));
+
+  // int32 bias at scale a_scale * w_scale[c] (requantized from the DQ's own scale when it differs)
+  std::vector<int32_t> bias(n, 0);
+  if (bias_dq) {
+    const auto* bt = ctx.GetInitializer(bias_dq->input(0));
+    NEURON_RETURN_IF_NOT(bt && bt->data_type() == onnx::TensorProto::INT32, "per-channel FC: bias must be int32");
+    QuantParamTensor bqp;
+    NEURON_RETURN_IF_NOT(ReadQuantParam(*bias_dq, ctx, bqp), "per-channel FC: bias DQ params are not constant");
+    const void* p = GetRawInitializerData(*bt);
+    std::vector<int32_t> q(n);
+    if (p) std::memcpy(q.data(), p, size_t{n} * 4);
+    else for (uint32_t i = 0; i < n && i < static_cast<uint32_t>(bt->int32_data_size()); ++i) q[i] = bt->int32_data(i);
+    for (uint32_t c = 0; c < n; ++c) {
+      const double bs = bqp.IsPerChannel() ? bqp.per_channel_scales[c] : bqp.scale;
+      const double bz = bqp.IsPerChannel() ? bqp.per_channel_zero_points[c] : bqp.zero_point;
+      const double want = static_cast<double>(a_scale) * b_qp.per_channel_scales[c];
+      bias[c] = static_cast<int32_t>(std::llround((q[c] - bz) * bs / want));
+    }
+  }
+  const std::string b_name = model_builder.GetUniqueName(b_weight.name() + "/fc_as_conv_b");
+  shaper.AddShape(b_name, Shape{n});
+  NEURON_RETURN_IF_ERROR(model_builder.AddOperandFromPersistMemoryBuffer(
+      b_name, bias.data(), OperandType(Type::TENSOR_INT32, Shape{n}, 0.0f, 0)));
+
+  // a [..., K] -> [1, M, 1, K] (NHWC) / [1, K, M, 1] (NCHW)
+  const Shape a_shape = shaper[a];
+  NEURON_RETURN_IF_NOT(!a_shape.empty() && a_shape.back() == k, "per-channel FC: input ", Shape2String(a_shape),
+                       " does not end in K=", k);
+  uint32_t m = 1;
+  for (size_t i = 0; i + 1 < a_shape.size(); ++i) m *= a_shape[i];
+  const bool nchw = model_builder.UseNCHW();
+  NEURON_RETURN_IF_NOT(!nchw, "per-channel FC: NCHW models are not handled");
+  const std::string a4 = model_builder.GetUniqueName(a + "/fc_as_conv_in");
+  shaper.AddShape(a4, Shape{1, m, 1, k});
+  NEURON_RETURN_IF_ERROR(model_builder.AddReshape(a, Shape{1, m, 1, k}, a4));
+
+  const std::string y4 = model_builder.GetUniqueName(output + "/fc_as_conv_out");
+  shaper.AddShape(y4, Shape{1, m, 1, n});
+  const auto& operand_indices = model_builder.GetOperandIndices();
+  std::vector<uint32_t> in{operand_indices.at(a4), operand_indices.at(w_name), operand_indices.at(b_name)};
+  for (int32_t v : {0, 0, 0, 0, 1, 1}) ADD_SCALAR_OPERAND(model_builder, in, v);  // pads l r t b, strides w h
+  ADD_SCALAR_OPERAND(model_builder, in, fuse_code);
+  ADD_SCALAR_OPERAND(model_builder, in, false);                                // NHWC
+  for (int32_t v : {1, 1}) ADD_SCALAR_OPERAND(model_builder, in, v);           // dilations
+  const OperandType y_type(y_qp.IsSigned() ? Type::TENSOR_QUANT8_ASYMM_SIGNED : Type::TENSOR_QUANT8_ASYMM,
+                           Shape{1, m, 1, n}, y_qp.scale, y_qp.zero_point);
+  NEURON_RETURN_IF_ERROR(model_builder.AddOperation(NEURON_CONV_2D, in, {y4}, {y_type}));
+  LOGS_NEURON(VERBOSE) << "per-channel FC as 1x1 conv: " << Shape2String(a_shape) << " x [" << k << "," << n
+                       << "] -> " << Shape2String(shaper[output]);
+  return model_builder.AddReshape(y4, shaper[output], output);
 }
 
 NeuronStatus AddRequantize(ModelBuilder& model_builder, const std::string& input, float scale, int32_t zero_point,

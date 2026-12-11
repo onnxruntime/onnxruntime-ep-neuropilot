@@ -61,6 +61,21 @@ inline bool IsQuantized8(wrapper::Type t) {
   return t == wrapper::Type::TENSOR_QUANT8_ASYMM || t == wrapper::Type::TENSOR_QUANT8_ASYMM_SIGNED;
 }
 
+// Quantized fully-connected with per-channel int8 weights (QDQ Gemm / constant-B MatMul).  NEURON_FULLY_CONNECTED
+// takes only per-tensor weights, so this lowers it as a 1x1 NEURON_CONV_2D, which takes symmetric per-channel weights:
+//   a [..., K] -> reshape [1, M, 1, K] -> conv (weights [N, 1, 1, K]) -> [1, M, 1, N] -> reshape to output [..., N]
+// b_weight: the int8 weight initializer, laid out [K, N] (b_is_nk false) or [N, K] (b_is_nk true).
+// bias_dq: the DequantizeLinear of the int32 bias initializer, or nullptr.
+NeuronStatus AddPerChannelFullyConnectedAsConv(ModelBuilder& model_builder, const NeuronGraphContext& ctx,
+                                               const std::string& a, const onnx::TensorProto& b_weight,
+                                               bool b_is_nk, const QuantParamTensor& b_qp,
+                                               const onnx::NodeProto* bias_dq,
+                                               const QuantParamTensor& y_qp, int32_t fuse_code,
+                                               const std::string& output);
+
+// True when a QDQ group input carries symmetric int8 per-channel weights along `axis`.
+bool IsSymmetricPerChannelInt8(const std::optional<QuantParamTensor>& qp, int axis, int rank);
+
 // Requantize a QUANT8 operand to another scale/zero point (NEURON_DEQUANTIZE -> NEURON_QUANTIZE; the MDLA
 // compiler folds the pair).  `output` gets the input's shape and quant8 signedness.
 NeuronStatus AddRequantize(ModelBuilder& model_builder, const std::string& input, float scale, int32_t zero_point,

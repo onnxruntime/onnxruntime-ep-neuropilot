@@ -1235,7 +1235,7 @@ NeuronStatus ModelBuilder::AddOperandFromConstantInitializer(
   OperandType float_op_type(Type::TENSOR_FLOAT32, shape);
   std::vector<float> float_buffer;
   using op_builder_helpers::DequantizeInitializerToBuffer;
-  std::optional<int64_t> axis = std::nullopt;  // no per-channel axis info in plugin EP
+  std::optional<int64_t> axis = type_info.scales.size() > 1 ? type_info.channel_dim : std::nullopt;
   switch (type_info.onnx_data_type) {
     case onnx::TensorProto::INT8:
       NEURON_RETURN_IF_ERROR(DequantizeInitializerToBuffer<int8_t>(
