@@ -370,7 +370,10 @@ void DetectQDQGroups(
 
     // Reject if DQ-absorbed inputs would be mixed with non-DQ float inputs
     // (incl. float initializers), which Neuron equally rejects.
-    if (found_dq && !is_gqa) {
+    // LayerNormalization is lowered as float maths between a DEQUANTIZE and a
+    // QUANTIZE, so a float gamma/beta next to DQ'd inputs is fine.
+    const bool float_inside = node.op_type() == "LayerNormalization";
+    if (found_dq && !is_gqa && !float_inside) {
       bool any_non_dq_activation = false;
       for (int j = 0; j < node.input_size() && !any_non_dq_activation; ++j) {
         const auto& inp = node.input(j);
