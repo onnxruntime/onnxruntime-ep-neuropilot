@@ -67,9 +67,9 @@ struct QuantParamTensor {
 
   bool IsPerChannel() const noexcept { return !per_channel_scales.empty(); }
 
-  // True for INT8 / INT16 (signed) quantized tensors.
+  // True for INT8 / INT16 / INT4 (signed) quantized tensors.
   bool IsSigned() const noexcept {
-    return quant_type == 3 /*INT8*/ || quant_type == 5 /*INT16*/;
+    return quant_type == 3 /*INT8*/ || quant_type == 5 /*INT16*/ || quant_type == 22 /*INT4*/;
   }
 
   // True for 16-bit quantized tensors (W4A16 / W8A16 activations).

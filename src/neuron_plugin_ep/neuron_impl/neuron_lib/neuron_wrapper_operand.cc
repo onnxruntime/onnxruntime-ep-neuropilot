@@ -312,6 +312,9 @@ size_t OperandType::GetElementByteSize() const {
     case Type::TENSOR_QUANT8_SYMM_PER_CHANNEL:
     case Type::TENSOR_QUANT8_ASYMM_PER_CHANNEL:
     case Type::TENSOR_QUANT8_ASYMM_SIGNED_PER_CHANNEL:
+    case Type::TENSOR_QUANT4_ASYMM:
+    case Type::TENSOR_QUANT4_ASYMM_SIGNED:
+    case Type::TENSOR_QUANT4_SYMM:  // the Neuron adapter takes int4 operand values one per byte
     case Type::BOOL:
     case Type::TENSOR_BOOL8:
       return 1;

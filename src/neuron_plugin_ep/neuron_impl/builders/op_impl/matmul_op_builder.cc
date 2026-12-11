@@ -387,7 +387,15 @@ NeuronStatus MatMulOpBuilder::BuildConstBFullyConnected(
     } else {
       b_scale      = bqp.scale;
       b_zero_point = bqp.zero_point;
-      b_type = bqp.IsSigned() ? Type::TENSOR_QUANT8_ASYMM_SIGNED : Type::TENSOR_QUANT8_ASYMM;
+      if (bqp.quant_type == onnx::TensorProto::INT4) {
+        // Per-tensor symmetric int4 weights (W4A8 / W4A16): the Neuron adapter
+        // rejects per-channel int4, so a model keeps per-column scales in a Mul
+        // after this MatMul.
+        NEURON_RETURN_IF_NOT(b_zero_point == 0, "QDQMatMul: int4 B must be symmetric (zp 0)");
+        b_type = Type::TENSOR_QUANT4_ASYMM_SIGNED;
+      } else {
+        b_type = bqp.IsSigned() ? Type::TENSOR_QUANT8_ASYMM_SIGNED : Type::TENSOR_QUANT8_ASYMM;
+      }
     }
     if (qdq->output_quant_params.has_value()) {
       y_scale      = qdq->output_quant_params->scale;
@@ -417,10 +425,48 @@ NeuronStatus MatMulOpBuilder::BuildConstBFullyConnected(
     const OperandType onnx_b_operand_type(b_type, onnx_b_shape, std::move(pc_params));
     NEURON_RETURN_IF_ERROR(AddInitializerTransposed(model_builder, onnx_b_operand_type,
                                                     actual_b_name, /*is_per_tensor_u8s8=*/false));
+  } else if (b_type == Type::TENSOR_QUANT4_ASYMM_SIGNED) {
+    // ONNX packs int4 two per byte (low nibble first) in [K, N]; the adapter
+    // takes one value per byte, transposed to FC's [N, K].
+    const auto& tensor = *model_builder.GetInitializerTensors().at(actual_b_name);
+    const auto* src = reinterpret_cast<const uint8_t*>(op_builder_helpers::GetRawInitializerData(tensor));
+    NEURON_RETURN_IF_NOT(src != nullptr, "QDQMatMul: no data for int4 B ", actual_b_name);
+    std::vector<uint8_t> buffer(static_cast<size_t>(k_dim) * n_dim);
+    for (uint32_t k = 0; k < k_dim; ++k) {
+      for (uint32_t n = 0; n < n_dim; ++n) {
+        const size_t i = static_cast<size_t>(k) * n_dim + n;
+        int v = (src[i / 2] >> ((i & 1) * 4)) & 0xF;
+        if (v > 7) v -= 16;
+        buffer[static_cast<size_t>(n) * k_dim + k] = static_cast<uint8_t>(static_cast<int8_t>(v));
+      }
+    }
+    const OperandType b_operand_type(b_type, Shape{n_dim, k_dim}, b_scale, 0);
+    NEURON_RETURN_IF_ERROR(model_builder.AddOperandFromPersistMemoryBuffer(actual_b_name, buffer.data(),
+                                                                           b_operand_type));
   } else {
     const OperandType onnx_b_operand_type(b_type, onnx_b_shape, b_scale, b_zero_point);
     NEURON_RETURN_IF_ERROR(AddInitializerTransposed(model_builder, onnx_b_operand_type,
                                                     actual_b_name, /*is_per_tensor_u8s8=*/false));
+  }
+
+  // The MDLA's FC with int4 weights ignores a non-zero input zero point (its results are garbage, cosine ~0,
+  // while zero point 0 is exact): feed it a zero-point-0 int8 copy of A, made once per A and shared by every
+  // int4 FC reading it.  uint8 zero point 128 keeps the scale (exact); other zero points widen it to fit.
+  std::string a_in = input1;
+  if (b_type == Type::TENSOR_QUANT4_ASYMM_SIGNED && a_zero_point != 0) {
+    const Type a_type = operand_types.at(input1).type;
+    NEURON_RETURN_IF_NOT(a_type == Type::TENSOR_QUANT8_ASYMM || a_type == Type::TENSOR_QUANT8_ASYMM_SIGNED,
+                         "QDQMatMul: int4 weights need a quant8 A with zero point 0, got A type ", static_cast<int>(a_type),
+                         " zero point ", a_zero_point);
+    const int32_t lo = a_type == Type::TENSOR_QUANT8_ASYMM ? 0 : -128;
+    const float widen = std::max({1.0f, (a_zero_point - lo) / 128.0f, (lo + 255 - a_zero_point) / 127.0f});
+    a_in = input1 + "/int4_zp0";
+    if (!operand_indices.count(a_in)) {
+      NEURON_RETURN_IF_ERROR(op_builder_helpers::AddRequantize(model_builder, input1, a_scale * widen, 0, a_in,
+                                                               onnx::TensorProto::INT8));
+    }
+    a_scale *= widen;
+    a_zero_point = 0;
   }
 
   // A: FC wants [rows, input_size]; flatten every leading dim of a rank > 2 A.
@@ -428,10 +474,10 @@ NeuronStatus MatMulOpBuilder::BuildConstBFullyConnected(
   const bool need_reshape = a_shape.size() != 2;
   uint32_t rows = 1;
   for (size_t i = 0; i + 1 < a_shape.size(); ++i) rows *= a_shape[i];
-  std::string fc_in = input1;
+  std::string fc_in = a_in;
   if (need_reshape) {
     fc_in = model_builder.GetUniqueName(node.name() + "/fc_in");
-    NEURON_RETURN_IF_ERROR(model_builder.AddReshape(input1, {rows, k_dim}, fc_in));
+    NEURON_RETURN_IF_ERROR(model_builder.AddReshape(a_in, {rows, k_dim}, fc_in));
   }
 
   // Zero bias in the type FC requires.

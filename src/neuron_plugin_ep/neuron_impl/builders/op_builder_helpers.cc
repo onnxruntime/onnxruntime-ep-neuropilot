@@ -998,7 +998,7 @@ NeuronStatus AddPerChannelFullyConnectedAsConv(ModelBuilder& model_builder, cons
 }
 
 NeuronStatus AddRequantize(ModelBuilder& model_builder, const std::string& input, float scale, int32_t zero_point,
-                           const std::string& output) {
+                           const std::string& output, int32_t output_onnx_type) {
   auto& shaper = model_builder.GetShaper();
   const auto in = model_builder.GetOperandTypes().at(input);  // copy: the map grows below
   NEURON_RETURN_IF_NOT(in.type == Type::TENSOR_QUANT8_ASYMM || in.type == Type::TENSOR_QUANT8_ASYMM_SIGNED,
@@ -1015,7 +1015,7 @@ NeuronStatus AddRequantize(ModelBuilder& model_builder, const std::string& input
   in_info.zero_points = {in.operandType.zeroPoint};
   NEURON_RETURN_IF_ERROR(model_builder.AddDequantizeLinear(input, in_info, deq));
   wrapper::OnnxDataTypeInfo out_info;
-  out_info.onnx_data_type = onnx_type;
+  out_info.onnx_data_type = output_onnx_type != 0 ? output_onnx_type : onnx_type;
   out_info.scales = {scale};
   out_info.zero_points = {zero_point};
   LOGS_NEURON(VERBOSE) << "Requantize '" << input << "' " << in.operandType.scale << "/" << in.operandType.zeroPoint
@@ -1348,8 +1348,11 @@ bool IsQuantizedIOSupported(const NeuronGraphContext& ctx, const onnx::NodeProto
       elem_type = ctx.GetElementType(name);
     }
 
-    // W8A16: a const-B MatMul (FULLY_CONNECTED) also takes int16 activations.
-    const bool wide_ok = node.op_type() == "MatMul" && elem_type == onnx::TensorProto::INT16;
+    // W4A16 / W8A16: a const-B MatMul (FULLY_CONNECTED) also takes int16
+    // activations and int4 weights.
+    const bool wide_ok = node.op_type() == "MatMul" &&
+                         (elem_type == onnx::TensorProto::INT16 ||
+                          (is_input && idx == 1 && elem_type == onnx::TensorProto::INT4));
     if (!wide_ok && elem_type != onnx::TensorProto::UINT8 && elem_type != onnx::TensorProto::INT8) {
       LOGS_NEURON(VERBOSE) << node.op_type() << " unsupported quant type "
                            << GetTensorProtoDataTypeStr(elem_type) << " at index " << idx;

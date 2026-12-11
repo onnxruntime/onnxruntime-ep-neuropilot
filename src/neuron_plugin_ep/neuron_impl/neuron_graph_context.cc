@@ -310,6 +310,14 @@ NeuronStatus NeuronGraphContext::GetScalarInt32(const std::string& name,
     }
     return NeuronStatus::OK();
   }
+  if (t->data_type() == onnx::TensorProto::INT4 || t->data_type() == onnx::TensorProto::UINT4) {
+    int32_t b = !t->raw_data().empty() ? static_cast<uint8_t>(t->raw_data()[0])
+                : !t->int32_data().empty() ? (t->int32_data(0) & 0xFF) : -1;
+    if (b < 0) return NeuronStatus{false, "GetScalarInt32(INT4): empty tensor"};
+    out = b & 0xF;
+    if (t->data_type() == onnx::TensorProto::INT4 && out > 7) out -= 16;
+    return NeuronStatus::OK();
+  }
   std::vector<int32_t> data;
   NEURON_RETURN_IF_ERROR(GetInt32Data(*t, data));
   NEURON_RETURN_IF_NOT(!data.empty(), "GetScalarInt32: empty tensor '", name, "'");

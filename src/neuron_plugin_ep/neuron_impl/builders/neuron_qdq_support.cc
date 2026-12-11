@@ -50,6 +50,26 @@ static std::vector<int32_t> ReadIntArray(const onnx::TensorProto& tp) {
     result.assign(tp.int32_data().begin(), tp.int32_data().end());
     return result;
   }
+  // INT4 / UINT4: two elements per byte, low nibble first (raw_data, or one
+  // packed byte per int32_data entry).
+  if (dt == onnx::TensorProto::INT4 || dt == onnx::TensorProto::UINT4) {
+    size_t count = 1;
+    for (auto d : tp.dims()) count *= static_cast<size_t>(d);
+    std::vector<uint8_t> bytes;
+    if (!tp.raw_data().empty()) {
+      bytes.assign(tp.raw_data().begin(), tp.raw_data().end());
+    } else {
+      for (int v : tp.int32_data()) bytes.push_back(static_cast<uint8_t>(v & 0xFF));
+    }
+    if (bytes.size() * 2 < count) return result;
+    result.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+      int32_t nib = (bytes[i / 2] >> ((i & 1) * 4)) & 0xF;
+      if (dt == onnx::TensorProto::INT4 && nib > 7) nib -= 16;
+      result[i] = nib;
+    }
+    return result;
+  }
   // INT16 / UINT16: two bytes per element in raw_data, else int32_data.
   if (dt == onnx::TensorProto::INT16 || dt == onnx::TensorProto::UINT16) {
     if (!tp.raw_data().empty()) {
@@ -192,7 +212,8 @@ bool ReadQuantParam(const onnx::NodeProto&    node,
           if (init) elem_type = init->data_type();
         }
         if (elem_type == onnx::TensorProto::INT8 ||
-            elem_type == onnx::TensorProto::INT16) {
+            elem_type == onnx::TensorProto::INT16 ||
+            elem_type == onnx::TensorProto::INT4) {
           out.quant_type = elem_type;
         }
         // UINT8 and others keep the default.

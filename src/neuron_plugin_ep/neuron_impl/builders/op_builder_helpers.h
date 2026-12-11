@@ -77,9 +77,10 @@ NeuronStatus AddPerChannelFullyConnectedAsConv(ModelBuilder& model_builder, cons
 bool IsSymmetricPerChannelInt8(const std::optional<QuantParamTensor>& qp, int axis, int rank);
 
 // Requantize a QUANT8 operand to another scale/zero point (NEURON_DEQUANTIZE -> NEURON_QUANTIZE; the MDLA
-// compiler folds the pair).  `output` gets the input's shape and quant8 signedness.
+// compiler folds the pair).  `output` gets the input's shape and, unless `output_onnx_type` (UINT8 / INT8) says
+// otherwise, its quant8 signedness.
 NeuronStatus AddRequantize(ModelBuilder& model_builder, const std::string& input, float scale, int32_t zero_point,
-                           const std::string& output);
+                           const std::string& output, int32_t output_onnx_type = 0);
 NeuronStatus AddSqueezeOp(ModelBuilder& model_builder, const std::string& node_name, const std::string& input, const std::string& output, std::vector<int32_t> axes);
 NeuronStatus AddMinMaxOperator(ModelBuilder& model_builder, const onnx::NodeProto& node, const NeuronGraphContext& ctx, const std::string& input1, const std::string& input2);
 NeuronStatus AddReshapeOperator(ModelBuilder& model_builder, const onnx::NodeProto& node, const NeuronGraphContext& ctx, const std::string& input, const std::vector<int32_t>& shape);
