@@ -1348,7 +1348,9 @@ bool IsQuantizedIOSupported(const NeuronGraphContext& ctx, const onnx::NodeProto
       elem_type = ctx.GetElementType(name);
     }
 
-    if (elem_type != onnx::TensorProto::UINT8 && elem_type != onnx::TensorProto::INT8) {
+    // W8A16: a const-B MatMul (FULLY_CONNECTED) also takes int16 activations.
+    const bool wide_ok = node.op_type() == "MatMul" && elem_type == onnx::TensorProto::INT16;
+    if (!wide_ok && elem_type != onnx::TensorProto::UINT8 && elem_type != onnx::TensorProto::INT8) {
       LOGS_NEURON(VERBOSE) << node.op_type() << " unsupported quant type "
                            << GetTensorProtoDataTypeStr(elem_type) << " at index " << idx;
       return false;

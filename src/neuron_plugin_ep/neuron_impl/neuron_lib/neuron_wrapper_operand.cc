@@ -319,6 +319,7 @@ size_t OperandType::GetElementByteSize() const {
     case Type::TENSOR_FLOAT16:
     case Type::TENSOR_QUANT16_SYMM:
     case Type::TENSOR_QUANT16_ASYMM:
+    case Type::TENSOR_QUANT16_ASYMM_SIGNED:
       return 2;
     case Type::TENSOR_FLOAT32:
     case Type::FLOAT32:

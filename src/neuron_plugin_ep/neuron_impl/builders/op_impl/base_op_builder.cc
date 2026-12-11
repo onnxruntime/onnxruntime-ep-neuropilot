@@ -248,6 +248,7 @@ bool IsRepresentableElementType(const onnx::NodeProto& node,
     case onnx::TensorProto::FLOAT16:
     case onnx::TensorProto::UINT8:
     case onnx::TensorProto::INT8:
+    case onnx::TensorProto::INT16:  // W4A16 / W8A16 activations (TENSOR_QUANT16_SYMM)
     case onnx::TensorProto::INT32:
     case onnx::TensorProto::BOOL:
       return true;

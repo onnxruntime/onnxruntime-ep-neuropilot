@@ -297,6 +297,19 @@ NeuronStatus NeuronGraphContext::GetScalarInt32(const std::string& name,
     }
     return NeuronStatus::OK();
   }
+  if (t->data_type() == onnx::TensorProto::INT16 || t->data_type() == onnx::TensorProto::UINT16) {
+    const bool s = t->data_type() == onnx::TensorProto::INT16;
+    if (t->raw_data().size() >= 2) {
+      uint16_t u;
+      std::memcpy(&u, t->raw_data().data(), 2);
+      out = s ? static_cast<int32_t>(static_cast<int16_t>(u)) : static_cast<int32_t>(u);
+    } else if (!t->int32_data().empty()) {
+      out = s ? static_cast<int32_t>(static_cast<int16_t>(t->int32_data(0) & 0xFFFF)) : (t->int32_data(0) & 0xFFFF);
+    } else {
+      return NeuronStatus{false, "GetScalarInt32(INT16): empty tensor"};
+    }
+    return NeuronStatus::OK();
+  }
   std::vector<int32_t> data;
   NEURON_RETURN_IF_ERROR(GetInt32Data(*t, data));
   NEURON_RETURN_IF_NOT(!data.empty(), "GetScalarInt32: empty tensor '", name, "'");

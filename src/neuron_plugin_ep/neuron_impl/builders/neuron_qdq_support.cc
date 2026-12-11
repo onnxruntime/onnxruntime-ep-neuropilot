@@ -50,6 +50,25 @@ static std::vector<int32_t> ReadIntArray(const onnx::TensorProto& tp) {
     result.assign(tp.int32_data().begin(), tp.int32_data().end());
     return result;
   }
+  // INT16 / UINT16: two bytes per element in raw_data, else int32_data.
+  if (dt == onnx::TensorProto::INT16 || dt == onnx::TensorProto::UINT16) {
+    if (!tp.raw_data().empty()) {
+      const size_t n = tp.raw_data().size() / 2;
+      result.resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        uint16_t u;
+        std::memcpy(&u, tp.raw_data().data() + 2 * i, 2);
+        result[i] = dt == onnx::TensorProto::INT16 ? static_cast<int32_t>(static_cast<int16_t>(u))
+                                                   : static_cast<int32_t>(u);
+      }
+    } else {
+      for (int v : tp.int32_data()) {
+        result.push_back(dt == onnx::TensorProto::INT16 ? static_cast<int32_t>(static_cast<int16_t>(v & 0xFFFF))
+                                                        : static_cast<int32_t>(v & 0xFFFF));
+      }
+    }
+    return result;
+  }
   if (!tp.raw_data().empty()) {
     if (dt == onnx::TensorProto::INT32) {
       const size_t n = tp.raw_data().size() / 4;

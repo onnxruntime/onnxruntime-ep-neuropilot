@@ -392,8 +392,14 @@ NeuronStatus MatMulOpBuilder::BuildConstBFullyConnected(
     if (qdq->output_quant_params.has_value()) {
       y_scale      = qdq->output_quant_params->scale;
       y_zero_point = qdq->output_quant_params->zero_point;
-      out_type = qdq->output_quant_params->IsSigned() ? Type::TENSOR_QUANT8_ASYMM_SIGNED
-                                                       : Type::TENSOR_QUANT8_ASYMM;
+      if (qdq->output_quant_params->Is16Bit()) {
+        NEURON_RETURN_IF_NOT(qdq->output_quant_params->quant_type == onnx::TensorProto::INT16 && y_zero_point == 0,
+                              "QDQMatMul: 16-bit output must be symmetric int16");
+        out_type = Type::TENSOR_QUANT16_SYMM;
+      } else {
+        out_type = qdq->output_quant_params->IsSigned() ? Type::TENSOR_QUANT8_ASYMM_SIGNED
+                                                         : Type::TENSOR_QUANT8_ASYMM;
+      }
     }
   }
 

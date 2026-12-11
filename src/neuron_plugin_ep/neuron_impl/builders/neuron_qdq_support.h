@@ -71,6 +71,9 @@ struct QuantParamTensor {
   bool IsSigned() const noexcept {
     return quant_type == 3 /*INT8*/ || quant_type == 5 /*INT16*/;
   }
+
+  // True for 16-bit quantized tensors (W4A16 / W8A16 activations).
+  bool Is16Bit() const noexcept { return quant_type == 5 /*INT16*/ || quant_type == 4 /*UINT16*/; }
 };
 
 // ---------------------------------------------------------------------------
