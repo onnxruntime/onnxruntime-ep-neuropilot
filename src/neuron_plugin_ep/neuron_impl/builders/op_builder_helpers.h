@@ -57,6 +57,10 @@ NeuronStatus AddNeuronUnevenSplit(ModelBuilder& model_builder, const std::string
 NeuronStatus AddNeuronBatchNormalization(ModelBuilder& model_builder, const std::string& input1, const std::string& input2, const std::string& input3, const std::string& output1, const std::string& output2, int32_t fuse_code, float output_scale = 0.0f, int32_t output_zero_point = 0);
 NeuronStatus AddBinaryOperator(int32_t op_type, ModelBuilder& model_builder, const std::string& input1, const std::string& input2, bool add_activation, int32_t fuse_code, const std::string& output, float output_scale = 0.0f, int32_t output_zero_point = 0);
 NeuronStatus AddIdentityOp(ModelBuilder& model_builder, const onnx::NodeProto& node, const NeuronGraphContext& ctx);
+// Requantize a QUANT8 operand to another scale/zero point (NEURON_DEQUANTIZE -> NEURON_QUANTIZE; the MDLA
+// compiler folds the pair).  `output` gets the input's shape and quant8 signedness.
+NeuronStatus AddRequantize(ModelBuilder& model_builder, const std::string& input, float scale, int32_t zero_point,
+                           const std::string& output);
 NeuronStatus AddSqueezeOp(ModelBuilder& model_builder, const std::string& node_name, const std::string& input, const std::string& output, std::vector<int32_t> axes);
 NeuronStatus AddMinMaxOperator(ModelBuilder& model_builder, const onnx::NodeProto& node, const NeuronGraphContext& ctx, const std::string& input1, const std::string& input2);
 NeuronStatus AddReshapeOperator(ModelBuilder& model_builder, const onnx::NodeProto& node, const NeuronGraphContext& ctx, const std::string& input, const std::vector<int32_t>& shape);

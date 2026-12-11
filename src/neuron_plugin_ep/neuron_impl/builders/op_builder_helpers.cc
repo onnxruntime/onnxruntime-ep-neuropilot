@@ -893,6 +893,32 @@ NeuronStatus AddIdentityOp(ModelBuilder& model_builder, const onnx::NodeProto& n
   return NeuronStatus::OK();
 }
 
+NeuronStatus AddRequantize(ModelBuilder& model_builder, const std::string& input, float scale, int32_t zero_point,
+                           const std::string& output) {
+  auto& shaper = model_builder.GetShaper();
+  const auto in = model_builder.GetOperandTypes().at(input);  // copy: the map grows below
+  NEURON_RETURN_IF_NOT(in.type == Type::TENSOR_QUANT8_ASYMM || in.type == Type::TENSOR_QUANT8_ASYMM_SIGNED,
+                       "AddRequantize: '", input, "' is not a per-tensor quant8 operand");
+  const int32_t onnx_type = in.type == Type::TENSOR_QUANT8_ASYMM_SIGNED ? onnx::TensorProto::INT8
+                                                                       : onnx::TensorProto::UINT8;
+  const std::string deq = model_builder.GetUniqueName(input + "/requant_dq");
+  const Shape shape = shaper[input];
+  shaper.AddShape(deq, shape);
+  shaper.AddShape(output, shape);
+  wrapper::OnnxDataTypeInfo in_info;
+  in_info.onnx_data_type = onnx_type;
+  in_info.scales = {in.operandType.scale};
+  in_info.zero_points = {in.operandType.zeroPoint};
+  NEURON_RETURN_IF_ERROR(model_builder.AddDequantizeLinear(input, in_info, deq));
+  wrapper::OnnxDataTypeInfo out_info;
+  out_info.onnx_data_type = onnx_type;
+  out_info.scales = {scale};
+  out_info.zero_points = {zero_point};
+  LOGS_NEURON(VERBOSE) << "Requantize '" << input << "' " << in.operandType.scale << "/" << in.operandType.zeroPoint
+                       << " -> '" << output << "' " << scale << "/" << zero_point;
+  return model_builder.AddQuantizeLinear(deq, out_info, output);
+}
+
 NeuronStatus AddSqueezeOp(ModelBuilder& model_builder,
                     const std::string& node_name,
                     const std::string& input, const std::string& output,
