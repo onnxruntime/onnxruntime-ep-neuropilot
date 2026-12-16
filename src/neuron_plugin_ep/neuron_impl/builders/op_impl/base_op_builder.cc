@@ -18,12 +18,14 @@
 
 #include "base_op_builder.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
 #include <onnx/onnx_pb.h>
 
 #include "../../op_capability_abi/op_capability_loader.h"
+#include "../op_builder_helpers.h"
 
 namespace onnxruntime {
 namespace neuron {
@@ -60,6 +62,31 @@ NeuronCapParams ToCapParams(const OpSupportCheckParams& params,
 NeuronStatus BaseOpBuilder::AddToModelBuilder(ModelBuilder& model_builder,
                                                const onnx::NodeProto& node,
                                                const NeuronGraphContext& ctx) const {
+  // A value-preserving op (Reshape, Transpose, ...) in a QDQ group whose Q node has other parameters than its input:
+  // the builders give the output the input's scale and zero point, which drops the requantization (and a Relu that
+  // the quantizer folded into it as a zero point of 0).  Build it into a temporary and requantize to the Q node's
+  // parameters.
+  static const char* kValueOps[] = {"Reshape", "Transpose", "Squeeze", "Unsqueeze", "Flatten", "Slice"};
+  const auto* qdq = ctx.GetQDQGroup(node.output(0));
+  const auto& types = model_builder.GetOperandTypes();
+  if (qdq && qdq->output_quant_params.has_value() && !qdq->output_quant_params->IsPerChannel() &&
+      std::any_of(std::begin(kValueOps), std::end(kValueOps), [&](const char* t) { return node.op_type() == t; }) &&
+      types.count(node.input(0))) {
+    const auto& in = types.at(node.input(0));
+    const auto& oqp = *qdq->output_quant_params;
+    if (op_builder_helpers::IsQuantized8(in.type) &&
+        (in.operandType.scale != oqp.scale || in.operandType.zeroPoint != oqp.zero_point)) {
+      onnx::NodeProto inner = node;
+      const std::string tmp = model_builder.GetUniqueName(node.output(0) + "/pre_requant");
+      model_builder.GetShaper().AddShape(tmp, model_builder.GetShaper()[node.output(0)]);
+      inner.set_output(0, tmp);
+      NEURON_RETURN_IF_ERROR(AddToModelBuilderImpl(model_builder, inner, ctx));
+      NEURON_RETURN_IF_ERROR(op_builder_helpers::AddRequantize(model_builder, tmp, oqp.scale, oqp.zero_point, node.output(0)));
+      LOGS_NEURON(VERBOSE) << node.op_type() << " [" << node.name() << "]: requantized " << in.operandType.scale << "/"
+                           << in.operandType.zeroPoint << " -> " << oqp.scale << "/" << oqp.zero_point;
+      return NeuronStatus::OK();
+    }
+  }
   NEURON_RETURN_IF_ERROR(AddToModelBuilderImpl(model_builder, node, ctx));
   LOGS_NEURON(VERBOSE) << "Operator name: [" << node.name()
                         << "] type: [" << node.op_type() << "] was added";
@@ -221,6 +248,7 @@ bool IsRepresentableElementType(const onnx::NodeProto& node,
     case onnx::TensorProto::FLOAT16:
     case onnx::TensorProto::UINT8:
     case onnx::TensorProto::INT8:
+    case onnx::TensorProto::INT16:  // W4A16 / W8A16 activations (TENSOR_QUANT16_SYMM)
     case onnx::TensorProto::INT32:
     case onnx::TensorProto::BOOL:
       return true;

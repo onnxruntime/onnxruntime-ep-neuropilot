@@ -65,6 +65,19 @@ bool GetGemmBiasSize(const Shape& c_shape, const NeuronRuntimeVersion& version, 
 }
 }  // namespace
 
+// QDQ Gemm whose B is symmetric int8 per output channel: built as a 1x1 conv (see AddPerChannelFullyConnectedAsConv).
+static const QDQNodeGroup* PerChannelQdqGemm(const onnx::NodeProto& node, const NeuronGraphContext& ctx) {
+  if (node.output_size() == 0 || node.input_size() < 2) return nullptr;
+  const auto* qdq = ctx.GetQDQGroup(node.output(0));
+  if (!qdq || qdq->input_quant_params.size() < 2 || !qdq->output_quant_params.has_value() ||
+      qdq->output_quant_params->IsPerChannel())
+    return nullptr;
+  const auto* b_dq = ctx.GetProducer(node.input(1));
+  if (!b_dq || b_dq->op_type() != "DequantizeLinear" || !ctx.GetInitializer(b_dq->input(0))) return nullptr;
+  const int64_t trans_b = NeuronGraphContext::GetAttrInt(node, "transB", 0);
+  return IsSymmetricPerChannelInt8(qdq->input_quant_params[1], trans_b ? 0 : 1, 2) ? qdq : nullptr;
+}
+
 class GemmOpBuilder : public BaseOpBuilder {
  public:
   void AddInitializersToSkip(ModelBuilder& model_builder,
@@ -120,7 +133,7 @@ void GemmOpBuilder::AddInitializersToSkip(ModelBuilder& model_builder,
 
     // For transB == 0, B will be transposed and added separately; skip it.
     // For QDQ Gemm, node.input(1) is the DQ output — skip the underlying quantized weight.
-    if (transB == 0 && node.input_size() > 1) {
+    if ((transB == 0 || PerChannelQdqGemm(node, ctx)) && node.input_size() > 1) {
       const std::string& b_input = node.input(1);
       const auto* b_dq = ctx.GetProducer(b_input);
       if (b_dq && b_dq->op_type() == "DequantizeLinear" && b_dq->input_size() > 0 &&
@@ -167,6 +180,20 @@ NeuronStatus GemmOpBuilder::AddToModelBuilderImpl(ModelBuilder& model_builder,
   const auto& input1 = node.input(0);   // A
   const auto& input2 = node.input(1);   // B
   const auto& output = node.output(0);  // Y
+
+  if (const auto* pc = is_quant_gemm ? PerChannelQdqGemm(node, ctx) : nullptr) {
+    const auto* b_dq = ctx.GetProducer(input2);
+    const onnx::NodeProto* bias_dq = nullptr;
+    if (node.input_size() > 2 && !node.input(2).empty()) {
+      bias_dq = ctx.GetProducer(node.input(2));
+      NEURON_RETURN_IF_NOT(bias_dq && bias_dq->op_type() == "DequantizeLinear",
+                           "per-channel QDQ Gemm: bias must come through a DequantizeLinear");
+    }
+    return AddPerChannelFullyConnectedAsConv(model_builder, ctx, input1, *ctx.GetInitializer(b_dq->input(0)),
+                                             transB != 0, *pc->input_quant_params[1], bias_dq,
+                                             *pc->output_quant_params, model_builder.FindActivation(node, ctx),
+                                             output);
+  }
 
   float a_scale = 0.0f, b_scale = 0.0f, y_scale = 0.0f;
   int32_t a_zero_point = 0, b_zero_point = 0, y_zero_point = 0;

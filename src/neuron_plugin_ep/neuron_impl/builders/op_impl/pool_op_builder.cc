@@ -126,8 +126,33 @@ NeuronStatus PoolOpBuilder::AddToModelBuilderImpl(
   float y_scale       = input_operand_type.operandType.scale;
   int32_t y_zero_point = input_operand_type.operandType.zeroPoint;
 
+  // A QDQ pool whose Q node carries another scale.  Max pooling commutes with
+  // requantization, so it pools at the input's scale and requantizes after.  An
+  // average at the input's (coarser) scale would lose precision, so average pools
+  // run in float between a DEQUANTIZE and a QUANTIZE instead.
+  const auto* qdq = ctx.GetQDQGroup(output);
+  const bool requant = qdq && qdq->output_quant_params.has_value() &&
+                       !qdq->output_quant_params->IsPerChannel() &&
+                       IsQuantized8(input_operand_type.type) &&
+                       (qdq->output_quant_params->scale != y_scale ||
+                        qdq->output_quant_params->zero_point != y_zero_point);
+  const bool float_avg = requant && op_code == NEURON_AVERAGE_POOL_2D;
+  std::string pool_in = input;
+  Type pool_type = input_operand_type.type;
+  if (float_avg) {
+    pool_in = model_builder.GetUniqueName(input + "/pool_f32");
+    shaper.AddShape(pool_in, shaper[input]);
+    wrapper::OnnxDataTypeInfo in_info;
+    in_info.onnx_data_type = input_operand_type.type == Type::TENSOR_QUANT8_ASYMM_SIGNED ? onnx::TensorProto::INT8
+                                                                                       : onnx::TensorProto::UINT8;
+    in_info.scales = {y_scale};
+    in_info.zero_points = {y_zero_point};
+    NEURON_RETURN_IF_ERROR(model_builder.AddDequantizeLinear(input, in_info, pool_in));
+    pool_type = Type::TENSOR_FLOAT32;
+  }
+
   std::vector<uint32_t> input_indices;
-  input_indices.push_back(operand_indices.at(input));
+  input_indices.push_back(operand_indices.at(pool_in));
 
   if (use_auto_pad) {
     ADD_SCALAR_OPERAND(model_builder, input_indices, nnapi_padding_code);
@@ -145,10 +170,27 @@ NeuronStatus PoolOpBuilder::AddToModelBuilderImpl(
   ADD_SCALAR_OPERAND(model_builder, input_indices, fuse_code);
   ADD_SCALAR_OPERAND(model_builder, input_indices, use_nchw);
 
-  const OperandType output_operand_type(operand_types.at(input).type, shaper[output],
-                                        y_scale, y_zero_point);
+  std::string pool_out = output;
+  if (requant) {
+    pool_out = model_builder.GetUniqueName(output + (float_avg ? "/pool_f32_out" : "/pool_in_scale"));
+    shaper.AddShape(pool_out, shaper[output]);
+  }
+  const OperandType output_operand_type = float_avg
+      ? OperandType(Type::TENSOR_FLOAT32, shaper[output])
+      : OperandType(pool_type, shaper[output], y_scale, y_zero_point);
   NEURON_RETURN_IF_ERROR(model_builder.AddOperation(op_code, input_indices,
-                                                    {output}, {output_operand_type}));
+                                                    {pool_out}, {output_operand_type}));
+  if (float_avg) {
+    wrapper::OnnxDataTypeInfo out_info;
+    out_info.onnx_data_type = qdq->output_quant_params->IsSigned() ? onnx::TensorProto::INT8
+                                                                   : onnx::TensorProto::UINT8;
+    out_info.scales = {qdq->output_quant_params->scale};
+    out_info.zero_points = {qdq->output_quant_params->zero_point};
+    NEURON_RETURN_IF_ERROR(model_builder.AddQuantizeLinear(pool_out, out_info, output));
+  } else if (requant) {
+    NEURON_RETURN_IF_ERROR(AddRequantize(model_builder, pool_out, qdq->output_quant_params->scale,
+                                         qdq->output_quant_params->zero_point, output));
+  }
   return NeuronStatus::OK();
 }
 

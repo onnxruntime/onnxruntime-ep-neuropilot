@@ -45,9 +45,15 @@ class LayerNormalizationOpBuilder : public BaseOpBuilder {
 void LayerNormalizationOpBuilder::AddInitializersToSkip(
     ModelBuilder& model_builder,
     const onnx::NodeProto& node,
-    const NeuronGraphContext& /*ctx*/) const {
-  model_builder.AddInitializerToSkip(node.input(1));  // gamma (scale)
-  model_builder.AddInitializerToSkip(node.input(2));  // beta
+    const NeuronGraphContext& ctx) const {
+  // gamma (scale) and beta are re-added as float32 constants; skip them and, when
+  // they come through a DequantizeLinear, the quantized initializer behind it.
+  for (int i = 1; i <= 2 && i < node.input_size(); ++i) {
+    model_builder.AddInitializerToSkip(node.input(i));
+    const auto* dq = ctx.GetProducer(node.input(i));
+    if (dq && dq->op_type() == "DequantizeLinear" && ctx.GetInitializer(dq->input(0)))
+      model_builder.AddInitializerToSkip(dq->input(0));
+  }
 }
 
 bool LayerNormalizationOpBuilder::HasSupportedInputsImpl(
@@ -71,7 +77,13 @@ NeuronStatus LayerNormalizationOpBuilder::AddToModelBuilderImpl(
   std::string input = node.input(0);
   const auto& output = node.output(0);
 
-  const int32_t input_elem_type = ctx.GetElementType(input);
+  int32_t input_elem_type = ctx.GetElementType(input);
+  // In a QDQ group the input operand is the quantized tensor behind the DQ.
+  {
+    const auto t = model_builder.GetOperandTypes().at(input).type;
+    if (t == Type::TENSOR_QUANT8_ASYMM) input_elem_type = onnx::TensorProto::UINT8;
+    else if (t == Type::TENSOR_QUANT8_ASYMM_SIGNED) input_elem_type = onnx::TensorProto::INT8;
+  }
 
   // The MTK extension op works on float32.  An fp16 input is cast up first and
   // the result cast back down below.
@@ -153,7 +165,11 @@ NeuronStatus LayerNormalizationOpBuilder::AddToModelBuilderImpl(
   NeuronOperationType ext_op_type;
   NEURON_RETURN_IF_ERROR(model_builder.GetExtensionGeneralOperationType(&ext_op_type));
 
-  const int32_t output_elem_type = ctx.GetElementType(output);
+  int32_t output_elem_type = ctx.GetElementType(output);
+  // A QDQ group's Q node gives the quantized output type and parameters.
+  const auto* qdq = ctx.GetQDQGroup(output);
+  const bool q_out = qdq && qdq->output_quant_params.has_value() && !qdq->output_quant_params->IsPerChannel();
+  if (q_out) output_elem_type = qdq->output_quant_params->IsSigned() ? onnx::TensorProto::INT8 : onnx::TensorProto::UINT8;
 
   if (output_elem_type == onnx::TensorProto::FLOAT16) {
     const std::string mediate_output = model_builder.GetUniqueName(output + "_fp32_mediate");
@@ -174,9 +190,14 @@ NeuronStatus LayerNormalizationOpBuilder::AddToModelBuilderImpl(
 
     wrapper::OnnxDataTypeInfo output_info;
     output_info.onnx_data_type = output_elem_type;
-    const auto& operand_types = model_builder.GetOperandTypes();
-    output_info.scales     = {operand_types.at(output).operandType.scale};
-    output_info.zero_points = {operand_types.at(output).operandType.zeroPoint};
+    if (q_out) {
+      output_info.scales      = {qdq->output_quant_params->scale};
+      output_info.zero_points = {qdq->output_quant_params->zero_point};
+    } else {
+      const auto& operand_types = model_builder.GetOperandTypes();
+      output_info.scales      = {operand_types.at(output).operandType.scale};
+      output_info.zero_points = {operand_types.at(output).operandType.zeroPoint};
+    }
     NEURON_RETURN_IF_ERROR(model_builder.AddQuantizeLinear(mediate_output, output_info, output));
   } else {
     const OperandType output_operand_type(Type::FLOAT32, shaper[input]);
